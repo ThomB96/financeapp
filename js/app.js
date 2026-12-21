@@ -1,14 +1,15 @@
-import { h, fmtMoney, fmtPct, fmtDate, fmtPeriod, monthShort, parseAmount, normIban, uid, todayIso, shiftMonth, inPeriod } from './util.js';
+import { h, fmtMoney, fmtMoneyRound, fmtPct, fmtDate, fmtPeriod, monthShort, parseAmount, normIban, uid, todayIso, shiftMonth, inPeriod } from './util.js';
 import { deriveKey, newSalt, encryptData, decryptFile, readHeader, DEFAULT_ITERATIONS } from './crypto.js';
 import { openDataFile, saveDataFile, openFromHandle, getLastHandle, pickFile, canWriteDirect, EXT } from './storage.js';
 import { parseBankFile, assignImportKeys } from './csv.js';
 import { newData, categoryById, accountById, findAccountByIban, txKind, isShared, categorize, applyRules, KIND_LABELS } from './model.js';
-import { summarize, monthlyTrend, computeSplit } from './finance.js';
+import { summarize, monthlyTrend, computeSplit, incomeByOwner, categoryAverages } from './finance.js';
 import { demoData } from './demo.js';
 
 const root = document.getElementById('app');
-const PALETTE = ['#2f6f5e', '#d08c3c', '#4a6fa5', '#b5534a', '#7a5ea8', '#3f8f9c', '#9a7b3a', '#5f7d45',
-  '#a8577e', '#6b6f78', '#c0703a', '#3d5a80'];
+// Categoriekleuren: bewust zonder de twee partnerkleuren (kobalt en saffraan).
+const PALETTE = ['#2F9C95', '#8E6CD1', '#D9667B', '#5DA9E9', '#B5893B', '#4F9D69', '#C77DBA', '#E58F4E',
+  '#2B3A8C', '#7C8BA1', '#9BC53D', '#6B4E9B'];
 
 const state = {
   data: null,
@@ -35,6 +36,11 @@ function rerender() {
   window.scrollTo(0, y);
 }
 
+/** Zoals el.append, maar slaat null/false over (append zou die als tekst "null" tonen). */
+function add(el, ...kids) {
+  el.append(...kids.filter(k => k !== null && k !== undefined && k !== false));
+}
+
 function markDirty() {
   state.dirty = true;
 }
@@ -52,6 +58,12 @@ function toast(msg) {
   toast.t = setTimeout(() => { state.toast = ''; rerender(); }, 3500);
 }
 
+/** Twee gestapelde strepen: het beeldmerk, afgeleid van de inkomens- en uitgavenstreep. */
+function brandMark(large = false) {
+  return h('span', { class: 'mark' + (large ? ' lg' : ''), 'aria-hidden': 'true' },
+    h('span', { class: 'mark-a' }), h('span', { class: 'mark-b' }));
+}
+
 function catName(id) {
   if (!id) return 'Ongecategoriseerd';
   const c = categoryById(state.data, id);
@@ -60,7 +72,7 @@ function catName(id) {
 
 function catColor(id) {
   const i = state.data.categories.findIndex(c => c.id === id);
-  return i < 0 ? '#b9b4aa' : PALETTE[i % PALETTE.length];
+  return i < 0 ? '#B9BBC9' : PALETTE[i % PALETTE.length];
 }
 
 function ownerLabel(owner) {
@@ -121,7 +133,7 @@ function renderUnlock() {
   const u = state.unlock;
   const box = h('div', { class: 'unlock' },
     h('div', { class: 'unlock-brand' },
-      h('div', { class: 'logo' }, '€'),
+      brandMark(true),
       h('h1', null, 'Huishoudboekje'),
       h('p', { class: 'muted' }, 'Jullie inkomsten en uitgaven, versleuteld in één bestand dat alleen jullie kunnen openen.')),
   );
@@ -130,7 +142,7 @@ function renderUnlock() {
   if (u.error) card.appendChild(h('div', { class: 'alert' }, u.error));
 
   if (u.mode === 'start') {
-    card.append(
+    add(card, 
       u.lastHandle ? h('button', { class: 'btn primary block', onclick: openLast }, `Open ${u.lastHandle.name}`) : null,
       h('button', { class: 'btn block' + (u.lastHandle ? '' : ' primary'), onclick: openExisting }, 'Bestaand bestand openen'),
       h('button', { class: 'btn block', onclick: () => { u.mode = 'new'; u.error = ''; rerender(); } }, 'Nieuw huishoudboekje'),
@@ -156,7 +168,7 @@ function renderUnlock() {
       rerender();
     };
     pw.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
-    card.append(
+    add(card, 
       h('h2', null, state.fileName),
       h('label', null, 'Wachtwoord', pw),
       h('button', { class: 'btn primary block', onclick: submit, disabled: u.busy }, u.busy ? 'Ontsleutelen…' : 'Openen'),
@@ -183,7 +195,7 @@ function renderUnlock() {
       rerender();
       await save();
     };
-    card.append(
+    add(card, 
       h('h2', null, 'Nieuw huishoudboekje'),
       h('div', { class: 'grid2' }, h('label', null, 'Jouw naam', n1), h('label', null, 'Partner', n2)),
       h('label', null, 'Wachtwoord (min. 12 tekens)', pw1),
@@ -253,7 +265,7 @@ function renderShell() {
 
   return h('div', { class: 'shell' },
     h('header', { class: 'topbar' },
-      h('div', { class: 'brand' }, h('span', { class: 'logo sm' }, '€'), h('span', null, 'Huishoudboekje')),
+      h('div', { class: 'brand' }, brandMark(), h('span', null, `${state.data.persons[0].name} & ${state.data.persons[1].name}`)),
       nav,
       h('div', { class: 'actions' },
         state.demo ? h('span', { class: 'pill' }, 'Voorbeelddata')
@@ -267,11 +279,12 @@ function renderShell() {
 
 // ---------------------------------------------------------------- overzicht
 
-function periodPicker(get, set, allowAll = false) {
+function periodPicker(get, set, allowAll = false, variant = '') {
   const p = get();
   const isYear = p.length === 4;
   const step = d => set(p === 'all' ? p : isYear ? String(Number(p) + d) : shiftMonth(p, d));
   const modeSel = h('select', {
+    'aria-label': 'Periode',
     onchange: e => {
       const v = e.target.value;
       const ref = p === 'all' ? todayIso().slice(0, 7) : p;
@@ -281,122 +294,235 @@ function periodPicker(get, set, allowAll = false) {
   h('option', { value: 'month', selected: p.length === 7 }, 'Maand'),
   h('option', { value: 'year', selected: isYear }, 'Jaar'),
   allowAll ? h('option', { value: 'all', selected: p === 'all' }, 'Alles') : null);
-  return h('div', { class: 'period' },
-    modeSel,
-    h('button', { class: 'btn sm ghost', onclick: () => step(-1), disabled: p === 'all', 'aria-label': 'Vorige' }, '‹'),
-    h('strong', { class: 'period-label' }, p === 'all' ? 'Alle transacties' : fmtPeriod(p)),
-    h('button', { class: 'btn sm ghost', onclick: () => step(1), disabled: p === 'all', 'aria-label': 'Volgende' }, '›'));
+  return h('div', { class: 'period ' + variant },
+    h('button', { class: 'step', onclick: () => step(-1), disabled: p === 'all', 'aria-label': 'Vorige periode' }, '‹'),
+    h('span', { class: 'period-label' }, p === 'all' ? 'Alle transacties' : fmtPeriod(p)),
+    h('button', { class: 'step', onclick: () => step(1), disabled: p === 'all', 'aria-label': 'Volgende periode' }, '›'),
+    modeSel);
+}
+
+function ownerColor(owner) {
+  return owner === 'p1' ? 'var(--p1)' : owner === 'p2' ? 'var(--p2)' : 'var(--joint)';
+}
+
+function goToTransactions(filter) {
+  Object.assign(state.tx, { account: '', q: '', category: '', ...filter });
+  state.view = 'transactions';
+  rerender();
+  window.scrollTo(0, 0);
 }
 
 function renderOverview() {
   const d = state.data;
   if (d.transactions.length === 0) {
-    return h('div', { class: 'empty card' },
-      h('h2', null, 'Nog geen transacties'),
-      h('p', null, '1. Vul bij Instellingen jullie netto-inkomen en rekeningen in.'),
-      h('p', null, '2. Importeer een CSV-export van ING of ABN AMRO, of voer transacties handmatig in.'),
-      h('button', { class: 'btn primary', onclick: () => { state.view = 'import'; rerender(); } }, 'Naar importeren'));
+    return h('div', { class: 'empty' },
+      h('h2', null, 'Nog niets te zien'),
+      h('p', null, 'Vul bij Instellingen jullie netto-inkomen in en importeer daarna een export van ING of ABN AMRO. Handmatig invoeren kan ook.'),
+      h('div', { class: 'row center' },
+        h('button', { class: 'btn primary', onclick: () => { state.view = 'import'; rerender(); } }, 'Bankexport importeren'),
+        h('button', { class: 'btn', onclick: () => { state.view = 'settings'; rerender(); } }, 'Instellingen')));
   }
   const s = summarize(d, state.period);
   const split = computeSplit(d, state.period);
   const endMonth = state.period.length === 4 ? state.period + '-12' : state.period;
   const trend = monthlyTrend(d, endMonth, 12);
 
-  const kpi = (label, value, cls = '') => h('div', { class: 'kpi ' + cls }, h('span', null, label), h('strong', null, value));
-
-  return h('div', { class: 'stack' },
-    periodPicker(() => state.period, v => { state.period = v; rerender(); }),
-    h('div', { class: 'kpis' },
-      kpi('Inkomsten', fmtMoney(s.income), 'pos'),
-      kpi('Uitgaven', fmtMoney(s.expense), 'neg'),
-      kpi('Over', fmtMoney(s.net), s.net >= 0 ? 'pos' : 'neg'),
-      kpi('Spaarquote', fmtPct(s.savingsRate))),
-    s.uncategorized > 0 ? h('div', { class: 'notice' },
-      h('span', null, `${s.uncategorized} transactie${s.uncategorized === 1 ? '' : 's'} zonder categorie in deze periode.`),
-      h('button', { class: 'btn sm', onclick: () => {
-        Object.assign(state.tx, { period: state.period, category: '__none', account: '', q: '' });
-        state.view = 'transactions'; rerender();
-      } }, 'Categoriseren')) : null,
-    h('div', { class: 'cols' },
-      renderCategoryCard(s),
-      renderSplitCard(split)),
-    renderTrendCard(trend));
+  return h('div', { class: 'overview' },
+    renderHero(s),
+    h('div', { class: 'ov-grid' },
+      renderCategories(s),
+      renderSplit(split)),
+    renderNetTrend(trend));
 }
 
-function renderCategoryCard(s) {
-  const max = Math.max(1, ...s.categories.map(c => c.amount));
-  return h('section', { class: 'card' },
-    h('h3', null, 'Uitgaven per categorie'),
-    s.categories.length === 0 ? h('p', { class: 'muted' }, 'Geen uitgaven in deze periode.') :
-      h('ul', { class: 'bars' }, s.categories.map(c =>
-        h('li', {
-          class: 'bar-row clickable',
-          onclick: () => {
-            Object.assign(state.tx, { period: state.period, category: c.categoryId || '__none', account: '', q: '' });
-            state.view = 'transactions'; rerender();
-          },
-        },
-        h('div', { class: 'bar-label' },
-          h('span', null, catName(c.categoryId)),
-          h('span', { class: 'num' }, fmtMoney(c.amount), h('small', null, ' ' + fmtPct(c.amount / s.expense)))),
-        h('div', { class: 'bar-track' },
-          h('div', { class: 'bar-fill', style: { width: Math.max(0, (c.amount / max) * 100) + '%', background: catColor(c.categoryId) } }))))));
-}
+// --- Blikvanger: twee strepen op dezelfde schaal -------------------------------
 
-function renderSplitCard(sp) {
+function renderHero(s) {
   const d = state.data;
-  const card = h('section', { class: 'card' }, h('h3', null, 'Verdeling naar rato'));
-  const incomeMissing = d.persons.some(p => !p.netIncome);
+  const byOwner = incomeByOwner(d, state.period);
+  const scale = Math.max(1, s.income, s.expense);
+  const pct = v => (Math.max(0, v) / scale) * 100;
+
+  let headline;
+  if (s.income === 0 && s.expense === 0) headline = 'Geen transacties in deze periode.';
+  else if (s.net >= 0) headline = `${fmtMoneyRound(s.net)} over van ${fmtMoneyRound(s.income)}`;
+  else headline = `${fmtMoneyRound(-s.net)} meer uitgegeven dan er binnenkwam`;
+
+  // Inkomensstreep: per partner (en gezamenlijk)
+  const owners = ['p1', 'p2', 'joint'].filter(o => (byOwner[o] || 0) > 0);
+  const incomeSegs = owners.map(o => {
+    const name = ownerLabel(o);
+    const w = pct(byOwner[o]);
+    return h('div', {
+      class: 'seg', style: { width: w + '%', background: ownerColor(o) },
+      title: `${name}: ${fmtMoney(byOwner[o])}`,
+    }, w > 12 ? h('span', null, name) : null);
+  });
+  if (s.net < 0) incomeSegs.push(h('div', { class: 'seg gap short', style: { width: pct(-s.net) + '%' }, title: `Tekort: ${fmtMoney(-s.net)}` }));
+
+  // Uitgavenstreep: grootste categorieën, rest samengevoegd
+  const top = s.categories.slice(0, 6);
+  const rest = s.categories.slice(6).reduce((sum, c) => sum + c.amount, 0);
+  const expenseSegs = top.map(c => {
+    const w = pct(c.amount);
+    return h('button', {
+      class: 'seg' + (c.categoryId ? '' : ' uncat'),
+      style: { width: w + '%', background: c.categoryId ? catColor(c.categoryId) : null },
+      title: `${catName(c.categoryId)}: ${fmtMoney(c.amount)}`,
+      onclick: () => goToTransactions({ period: state.period, category: c.categoryId || '__none' }),
+    }, w > 12 ? h('span', null, catName(c.categoryId)) : null);
+  });
+  if (rest > 0) expenseSegs.push(h('div', { class: 'seg rest', style: { width: pct(rest) + '%' }, title: `Overige categorieën: ${fmtMoney(rest)}` }));
+  if (s.net > 0) expenseSegs.push(h('div', { class: 'seg gap over', style: { width: pct(s.net) + '%' }, title: `Over: ${fmtMoney(s.net)}` },
+    pct(s.net) > 10 ? h('span', null, 'over') : null));
+
+  return h('section', { class: 'hero' },
+    h('div', { class: 'hero-inner' },
+      h('div', { class: 'hero-top' },
+        periodPicker(() => state.period, v => { state.period = v; rerender(); }, false, 'on-dark')),
+      h('h1', { class: 'hero-line' }, headline),
+      h('div', { class: 'stripes' },
+        h('div', { class: 'stripe-row' },
+          h('span', { class: 'stripe-name' }, 'Binnen'),
+          h('div', { class: 'stripe' }, incomeSegs),
+          h('span', { class: 'stripe-total' }, fmtMoney(s.income))),
+        h('div', { class: 'stripe-row' },
+          h('span', { class: 'stripe-name' }, 'Uit'),
+          h('div', { class: 'stripe' }, expenseSegs),
+          h('span', { class: 'stripe-total' }, fmtMoney(s.expense)))),
+      h('dl', { class: 'facts' },
+        h('div', null, h('dt', null, 'Spaarquote'), h('dd', null, fmtPct(s.savingsRate))),
+        ...owners.filter(o => o !== 'joint').map(o =>
+          h('div', null, h('dt', null, h('i', { class: 'dot', style: { background: ownerColor(o) } }), `Inkomen ${ownerLabel(o)}`), h('dd', null, fmtMoney(byOwner[o])))),
+        s.uncategorized > 0 ? h('div', { class: 'fact-action' },
+          h('button', { class: 'link-btn', onclick: () => goToTransactions({ period: state.period, category: '__none' }) },
+            `${s.uncategorized} zonder categorie`)) : null)));
+}
+
+// --- Categorieën met afwijking t.o.v. eerdere maanden --------------------------
+
+function renderCategories(s) {
+  const isMonth = state.period.length === 7;
+  const avg = isMonth ? categoryAverages(state.data, state.period, 3) : new Map();
+  const max = Math.max(1, ...s.categories.map(c => c.amount));
+  return h('section', { class: 'panel cats' },
+    h('header', { class: 'panel-head' },
+      h('h2', null, 'Waar het geld heen ging'),
+      isMonth && avg.monthsWithData ? h('p', { class: 'panel-sub' }, `Vergeleken met het gemiddelde van de ${avg.monthsWithData === 1 ? 'vorige maand' : `vorige ${avg.monthsWithData} maanden`}`) : null),
+    s.categories.length === 0 ? h('p', { class: 'muted' }, 'Geen uitgaven in deze periode.') :
+      h('ol', { class: 'cat-rank' }, s.categories.map(c => {
+        const a = avg.get(c.categoryId);
+        let delta = null;
+        if (isMonth && avg.monthsWithData) {
+          const diff = c.amount - (a || 0);
+          const rel = a ? diff / a : Infinity;
+          if (!a) delta = h('span', { class: 'delta new' }, 'nieuw');
+          else if (Math.abs(rel) >= 0.1 && Math.abs(diff) >= 1000) {
+            delta = h('span', { class: 'delta ' + (diff > 0 ? 'up' : 'down') },
+              `${diff > 0 ? '+' : '−'}${fmtMoney(Math.abs(diff))}`);
+          }
+        }
+        return h('li', null,
+          h('button', { class: 'cat-row', onclick: () => goToTransactions({ period: state.period, category: c.categoryId || '__none' }) },
+            h('span', { class: 'cat-name' },
+              h('i', { class: 'dot' + (c.categoryId ? '' : ' uncat'), style: { background: c.categoryId ? catColor(c.categoryId) : null } }),
+              catName(c.categoryId)),
+            h('span', { class: 'cat-amount num' }, fmtMoney(c.amount)),
+            h('span', { class: 'cat-delta' }, delta),
+            h('span', { class: 'cat-bar' },
+              h('span', { class: 'cat-fill' + (c.categoryId ? '' : ' uncat'), style: { width: (c.amount / max) * 100 + '%', background: c.categoryId ? catColor(c.categoryId) : null } }))));
+      })));
+}
+
+// --- Wie draagt wat --------------------------------------------------------------
+
+function renderSplit(sp) {
+  const d = state.data;
+  const panel = h('section', { class: 'panel split-panel' },
+    h('header', { class: 'panel-head' },
+      h('h2', null, 'Wie draagt wat'),
+      h('p', { class: 'panel-sub' }, 'Inleg en gedeelde uitgaven, naar rato van netto-inkomen')));
   if (!sp.hasJoint) {
-    card.append(h('p', { class: 'muted' }, 'Markeer bij Instellingen een rekening als "Gezamenlijk" om de verdeling te zien.'));
-    return card;
+    add(panel, h('p', { class: 'muted' }, 'Geef bij Instellingen aan welke rekening gezamenlijk is. Dan zie je hier hoe jullie bijdragen zich verhouden.'),
+      h('button', { class: 'btn sm', onclick: () => { state.view = 'settings'; rerender(); } }, 'Rekeningen instellen'));
+    return panel;
   }
-  if (incomeMissing) card.append(h('p', { class: 'fine warn' }, 'Netto-inkomen ontbreekt bij Instellingen; nu wordt 50/50 gebruikt.'));
   if (sp.totalContribution === 0) {
-    card.append(h('p', { class: 'muted' }, 'Geen inleg of gedeelde uitgaven gevonden in deze periode.'));
-    return card;
+    add(panel, h('p', { class: 'muted' }, 'Geen inleg of gedeelde uitgaven in deze periode.'));
+    return panel;
   }
-  card.append(h('table', { class: 'split' },
-    h('thead', null, h('tr', null, h('th', null, ''), ...sp.persons.map(p => h('th', { class: 'num' }, p.name)))),
-    h('tbody', null,
-      h('tr', null, h('td', null, 'Verhouding inkomen'), ...sp.persons.map(p => h('td', { class: 'num' }, fmtPct(p.ratio)))),
-      h('tr', null, h('td', null, 'Inleg gezamenlijk'), ...sp.persons.map(p => h('td', { class: 'num' }, fmtMoney(p.deposits)))),
-      h('tr', null, h('td', null, 'Gedeeld betaald van eigen rekening'), ...sp.persons.map(p => h('td', { class: 'num' }, fmtMoney(p.paidShared)))),
-      h('tr', { class: 'sum' }, h('td', null, 'Totale bijdrage'), ...sp.persons.map(p => h('td', { class: 'num' }, fmtMoney(p.contribution)))),
-      h('tr', null, h('td', null, 'Deel naar rato'), ...sp.persons.map(p => h('td', { class: 'num' }, fmtMoney(p.fair)))))));
+  const max = Math.max(...sp.persons.flatMap(p => [p.contribution, p.fair]), 1);
+  add(panel, h('div', { class: 'givers' }, sp.persons.map(p =>
+    h('div', { class: 'giver' },
+      h('div', { class: 'giver-head' },
+        h('span', { class: 'giver-name' }, h('i', { class: 'dot', style: { background: ownerColor(p.id) } }), p.name),
+        h('span', { class: 'giver-ratio' }, `${fmtPct(p.ratio)} van het inkomen`)),
+      h('div', { class: 'giver-track' },
+        h('span', { class: 'giver-fill', style: { width: (p.contribution / max) * 100 + '%', background: ownerColor(p.id) } }),
+        h('span', { class: 'giver-mark', style: { left: (p.fair / max) * 100 + '%' }, title: `Deel naar rato: ${fmtMoney(p.fair)}` })),
+      h('div', { class: 'giver-nums' },
+        h('span', null, 'Bijgedragen ', h('strong', { class: 'num' }, fmtMoney(p.contribution))),
+        h('span', null, 'Naar rato ', h('strong', { class: 'num' }, fmtMoney(p.fair))))))));
 
   const [a, b] = sp.persons;
   const diff = Math.abs(a.balance);
-  let verdict;
-  if (diff < 500) verdict = h('p', { class: 'verdict ok' }, 'In balans: de bijdragen kloppen met de inkomensverhouding.');
-  else {
+  if (diff < 500) {
+    add(panel, h('p', { class: 'verdict even' }, 'Jullie bijdragen zijn in balans met de inkomensverhouding.'));
+  } else {
     const under = a.balance < 0 ? a : b;
     const over = a.balance < 0 ? b : a;
-    verdict = h('p', { class: 'verdict' }, `${under.name} heeft ${fmtMoney(diff)} minder bijgedragen dan naar rato. Verrekenen met ${over.name}, of volgende periode meer inleggen.`);
+    add(panel, h('p', { class: 'verdict' },
+      h('strong', { class: 'num' }, fmtMoney(diff)),
+      ` van ${under.name} naar ${over.name} maakt het gelijk.`));
   }
-  card.append(verdict,
+  if (d.persons.some(p => !p.netIncome)) {
+    add(panel, h('p', { class: 'fine warn' }, 'Er ontbreekt een netto-inkomen bij Instellingen, dus nu wordt 50/50 gerekend.'));
+  }
+  add(panel, h('details', { class: 'how' },
+    h('summary', null, 'Hoe is dit berekend?'),
+    h('table', { class: 'split' },
+      h('thead', null, h('tr', null, h('th', null, ''), ...sp.persons.map(p => h('th', { class: 'num' }, p.name)))),
+      h('tbody', null,
+        h('tr', null, h('td', null, 'Inleg op de gezamenlijke rekening'), ...sp.persons.map(p => h('td', { class: 'num' }, fmtMoney(p.deposits)))),
+        h('tr', null, h('td', null, 'Gedeelde uitgaven van eigen rekening'), ...sp.persons.map(p => h('td', { class: 'num' }, fmtMoney(p.paidShared)))),
+        h('tr', { class: 'sum' }, h('td', null, 'Totaal bijgedragen'), ...sp.persons.map(p => h('td', { class: 'num' }, fmtMoney(p.contribution)))),
+        h('tr', null, h('td', null, 'Deel naar rato'), ...sp.persons.map(p => h('td', { class: 'num' }, fmtMoney(p.fair)))))),
     h('p', { class: 'fine' },
-      `Gedeelde uitgaven: ${fmtMoney(sp.sharedExpenses)}. `,
-      sp.jointSurplus >= 0 ? `De gezamenlijke pot groeide met ${fmtMoney(sp.jointSurplus)}.` : `De gezamenlijke pot kromp met ${fmtMoney(-sp.jointSurplus)}.`));
-  return card;
+      `Gedeelde uitgaven deze periode: ${fmtMoney(sp.sharedExpenses)}. `,
+      sp.jointSurplus >= 0
+        ? `Er bleef ${fmtMoney(sp.jointSurplus)} achter op de gezamenlijke rekening.`
+        : `De gezamenlijke rekening leverde ${fmtMoney(-sp.jointSurplus)} in.`)));
+  return panel;
 }
 
-function renderTrendCard(trend) {
-  const max = Math.max(1, ...trend.flatMap(t => [t.income, t.expense]));
-  return h('section', { class: 'card' },
-    h('div', { class: 'card-head' },
-      h('h3', null, 'Laatste 12 maanden'),
-      h('div', { class: 'legend' }, h('span', { class: 'dot inc' }), 'Inkomsten', h('span', { class: 'dot exp' }), 'Uitgaven')),
-    h('div', { class: 'trend' }, trend.map(t =>
-      h('button', {
-        class: 'trend-col' + (t.period === state.period ? ' current' : ''),
-        title: `${fmtPeriod(t.period)}: inkomsten ${fmtMoney(t.income)}, uitgaven ${fmtMoney(t.expense)}`,
-        onclick: () => { state.period = t.period; rerender(); },
+// --- Wat bleef er over, per maand ----------------------------------------------
+
+function renderNetTrend(trend) {
+  const nets = trend.map(t => ({ ...t, net: t.income - t.expense }));
+  // Boven de lijn wat overbleef, eronder tekorten; de ruimte volgt de echte verhouding.
+  const maxPos = Math.max(0, ...nets.map(t => t.net));
+  const maxNeg = Math.max(0, ...nets.map(t => -t.net));
+  const rows = `${maxPos || (maxNeg ? 0 : 1)}fr ${maxNeg}fr auto`;
+  const withData = nets.filter(t => t.income || t.expense);
+  const avgNet = withData.length ? Math.round(withData.reduce((s, t) => s + t.net, 0) / withData.length) : 0;
+  return h('section', { class: 'panel net' },
+    h('header', { class: 'panel-head' },
+      h('h2', null, 'Wat er per maand overbleef'),
+      h('p', { class: 'panel-sub' }, withData.length ? `Gemiddeld ${fmtMoney(avgNet)} per maand over de laatste ${withData.length} maanden` : '')),
+    h('div', { class: 'net-chart', role: 'list' }, nets.map(t => {
+      const hpct = t.net > 0 ? (t.net / maxPos) * 100 : t.net < 0 ? (-t.net / maxNeg) * 100 : 0;
+      const rate = t.income > 0 ? t.net / t.income : NaN;
+      return h('button', {
+        class: 'net-col' + (t.period === state.period ? ' current' : ''),
+        style: { gridTemplateRows: rows },
+        role: 'listitem',
+        title: `${fmtPeriod(t.period)}: ${t.net >= 0 ? 'over' : 'tekort'} ${fmtMoney(Math.abs(t.net))}${isFinite(rate) ? `, spaarquote ${fmtPct(rate)}` : ''}`,
+        onclick: () => { state.period = t.period; rerender(); window.scrollTo({ top: 0, behavior: 'smooth' }); },
       },
-      h('div', { class: 'trend-bars' },
-        h('div', { class: 'tb inc', style: { height: (Math.max(0, t.income) / max) * 100 + '%' } }),
-        h('div', { class: 'tb exp', style: { height: (Math.max(0, t.expense) / max) * 100 + '%' } })),
-      h('span', { class: 'trend-label' }, monthShort(t.period))))));
+      h('span', { class: 'net-up' }, t.net > 0 ? h('span', { class: 'net-bar pos', style: { height: hpct + '%' } }) : null),
+      h('span', { class: 'net-down' }, t.net < 0 ? h('span', { class: 'net-bar neg', style: { height: hpct + '%' } }) : null),
+      h('span', { class: 'net-label' }, monthShort(t.period)));
+    })));
 }
 
 // ---------------------------------------------------------------- transacties
@@ -479,7 +605,7 @@ function renderTransactions() {
       h('label', { class: 'check', title: 'Bij handmatig categoriseren een regel maken voor deze tegenpartij' },
         h('input', { type: 'checkbox', checked: f.remember, onchange: e => { f.remember = e.target.checked; } }),
         'Keuze onthouden als regel')),
-    h('div', { class: 'list-meta muted' }, `${list.length} transacties · saldo ${fmtMoney(total)} (excl. overboekingen)`),
+    h('div', { class: 'list-meta muted' }, `${list.length} transacties, samen ${fmtMoney(total)} (zonder overboekingen)`),
     h('div', { class: 'txlist' },
       shown.length === 0 ? h('p', { class: 'muted pad' }, 'Geen transacties gevonden.') : null,
       shown.map(tx => renderTxRow(tx))),
@@ -496,7 +622,7 @@ function renderTxRow(tx) {
       h('div', { class: 'tx-cp' }, tx.counterparty || '(geen naam)'),
       h('div', { class: 'tx-sub' },
         tx.description ? h('span', null, tx.description) : null,
-        h('span', { class: 'tag' }, acc ? acc.name : 'Onbekende rekening'),
+        h('span', { class: 'tag' }, h('i', { class: 'dot', style: { background: acc ? ownerColor(acc.owner) : 'var(--muted)' } }), acc ? acc.name : 'Onbekende rekening'),
         tx.source === 'manual' ? h('span', { class: 'tag' }, 'handmatig') : null)),
     h('div', { class: 'tx-cat' }, categorySelect(tx.categoryId, v => setCategory(tx, v))),
     h('div', { class: 'tx-shared' },

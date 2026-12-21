@@ -106,3 +106,32 @@ export function computeSplit(data, period) {
     hasJoint: jointIds.size > 0,
   };
 }
+
+/** Inkomen per eigenaar ('p1', 'p2', 'joint') in een periode. */
+export function incomeByOwner(data, period) {
+  const out = {};
+  for (const tx of data.transactions) {
+    if (!inPeriod(tx.date, period) || txKind(data, tx) !== 'income') continue;
+    const acc = accountById(data, tx.accountId);
+    const owner = acc ? acc.owner : 'joint';
+    out[owner] = (out[owner] || 0) + tx.amount;
+  }
+  return out;
+}
+
+/** Gemiddelde uitgaven per categorie over de `n` maanden vóór `period` (YYYY-MM). */
+export function categoryAverages(data, period, n = 3) {
+  const totals = new Map();
+  let monthsWithData = 0;
+  for (let i = 1; i <= n; i++) {
+    const s = summarize(data, shiftMonth(period, -i));
+    if (s.expense === 0 && s.income === 0) continue;
+    monthsWithData++;
+    for (const c of s.categories) totals.set(c.categoryId, (totals.get(c.categoryId) || 0) + c.amount);
+  }
+  const avg = new Map();
+  if (monthsWithData === 0) return avg;
+  for (const [k, v] of totals) avg.set(k, Math.round(v / monthsWithData));
+  avg.monthsWithData = monthsWithData;
+  return avg;
+}

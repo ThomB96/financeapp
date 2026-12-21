@@ -6,6 +6,13 @@ export function fmtMoney(cents) {
   return eur.format((cents || 0) / 100);
 }
 
+const eurRound = new Intl.NumberFormat('nl-NL', { style: 'currency', currency: 'EUR', maximumFractionDigits: 0, minimumFractionDigits: 0 });
+
+/** Afgerond op hele euro's, voor koppen. */
+export function fmtMoneyRound(cents) {
+  return eurRound.format(Math.round((cents || 0) / 100));
+}
+
 export function fmtPct(fraction) {
   if (!isFinite(fraction)) return '–';
   return (fraction * 100).toLocaleString('nl-NL', { maximumFractionDigits: 1 }) + '%';

@@ -44,6 +44,10 @@ export function demoData() {
     // Robin doet soms boodschappen van eigen rekening (gedeeld)
     if (i % 2 === 0) add('a_robin', day(9), -vary(6500, 0.3), 'Lidl', '', '');
     add('a_sam', day(28), -50000, 'Spaarrekening Sam', 'NL00TEST0000000004', 'Sparen');
+    if (i === 5) { // zomervakantie: deze maand komt er meer uit dan binnen
+      add('a_joint', day(12), -184000, 'Transavia', '', 'Vluchten');
+      add('a_joint', day(13), -162500, 'Booking.com', '', 'Appartement');
+    }
   }
   d.accounts.push({ id: 'a_spaar', name: 'Spaarrekening Sam', iban: 'NL00TEST0000000004', owner: 'p1' });
   d.rules.push({ id: uid('r'), pattern: 'woningverhuur', field: 'counterparty', categoryId: 'cat_wonen' });
