@@ -1,6 +1,6 @@
 // Berekeningen: maandoverzicht, uitgaven per categorie en verdeling naar rato.
 import { inPeriod, shiftMonth } from './util.js';
-import { txKind, isShared, accountById, findAccountByIban } from './model.js';
+import { txKind, isShared, accountById, findAccountByIban, txParts, partKind } from './model.js';
 
 /**
  * Overzicht voor een periode ('YYYY-MM', 'YYYY' of 'all').
@@ -13,14 +13,17 @@ export function summarize(data, period, filter = () => true) {
   let uncategorized = 0;
   for (const tx of data.transactions) {
     if (!inPeriod(tx.date, period) || !filter(tx)) continue;
-    const kind = txKind(data, tx);
-    if (kind === 'transfer') continue;
+    if (txKind(data, tx) === 'transfer' && !tx.splits) continue;
     if (!tx.categoryId) uncategorized++;
-    if (kind === 'income') income += tx.amount;
-    else {
-      expense += -tx.amount;
-      const key = tx.categoryId || null;
-      byCategory.set(key, (byCategory.get(key) || 0) + -tx.amount);
+    for (const part of txParts(tx)) {
+      const kind = partKind(data, part);
+      if (kind === 'transfer') continue;
+      if (kind === 'income') income += part.amount;
+      else {
+        expense += -part.amount;
+        const key = part.categoryId || null;
+        byCategory.set(key, (byCategory.get(key) || 0) + -part.amount);
+      }
     }
   }
   const categories = [...byCategory.entries()]
@@ -84,9 +87,11 @@ export function computeSplit(data, period) {
       }
       continue;
     }
-    if (kind !== 'expense' || !isShared(data, tx)) continue;
-    if (acc.owner === 'joint') sharedFromJoint += -tx.amount;
-    else if (byId[acc.owner]) { byId[acc.owner].paidShared += -tx.amount; sharedFromOwn += -tx.amount; }
+    if (!isShared(data, tx)) continue;
+    const spent = txParts(tx).reduce((s, part) => s + (partKind(data, part) === 'expense' ? -part.amount : 0), 0);
+    if (!spent) continue;
+    if (acc.owner === 'joint') sharedFromJoint += spent;
+    else if (byId[acc.owner]) { byId[acc.owner].paidShared += spent; sharedFromOwn += spent; }
   }
 
   const totalContribution = persons.reduce((s, p) => s + p.deposits + p.paidShared, 0);
@@ -134,4 +139,22 @@ export function categoryAverages(data, period, n = 3) {
   for (const [k, v] of totals) avg.set(k, Math.round(v / monthsWithData));
   avg.monthsWithData = monthsWithData;
   return avg;
+}
+
+/**
+ * Openstaand saldo tussen de partners over alle maanden t/m `uptoPeriod`, na
+ * vastgelegde verrekeningen. Positief: persoon 1 heeft meer bijgedragen dan zijn deel.
+ */
+export function openBalance(data, uptoPeriod) {
+  const months = new Set(data.transactions.map(t => t.date.slice(0, 7)).filter(p => p <= uptoPeriod));
+  let bal = 0;
+  for (const p of months) bal += computeSplit(data, p).persons[0].balance;
+  const [p1] = data.persons;
+  for (const s of data.settlements || []) {
+    if (s.period > uptoPeriod) continue;
+    // Een betaling van p2 aan p1 verkleint wat p1 nog tegoed heeft.
+    if (s.to === p1.id) bal -= s.amount;
+    else if (s.from === p1.id) bal += s.amount;
+  }
+  return bal;
 }

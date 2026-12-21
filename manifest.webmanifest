@@ -1,0 +1,15 @@
+{
+  "name": "Huishoudboekje",
+  "short_name": "Huishoudboekje",
+  "description": "Jullie inkomsten en uitgaven, versleuteld in één bestand.",
+  "lang": "nl",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#1B1F3B",
+  "theme_color": "#F6F6F3",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

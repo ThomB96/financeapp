@@ -1,85 +1,35 @@
-import { h, fmtMoney, fmtMoneyRound, fmtPct, fmtDate, fmtPeriod, monthShort, parseAmount, normIban, uid, todayIso, shiftMonth, inPeriod } from './util.js';
+import { h, fmtMoney, fmtMoneyRound, fmtPct, fmtDate, fmtDateShort, fmtPeriod, monthShort, parseAmount, normIban, uid, todayIso, inPeriod, daysBetween, fmtRelDays } from './util.js';
 import { deriveKey, newSalt, encryptData, decryptFile, readHeader, DEFAULT_ITERATIONS } from './crypto.js';
 import { openDataFile, saveDataFile, openFromHandle, getLastHandle, pickFile, canWriteDirect, EXT } from './storage.js';
-import { parseBankFile, assignImportKeys } from './csv.js';
-import { newData, categoryById, accountById, findAccountByIban, txKind, isShared, categorize, applyRules, KIND_LABELS } from './model.js';
+import { parseBankFile, assignImportKeys, latestBalances } from './csv.js';
+import { newData, migrateData, categoryById, accountById, findAccountByIban, txKind, isShared, categorize, applyRules, KIND_LABELS, txParts } from './model.js';
 import { summarize, monthlyTrend, computeSplit, incomeByOwner, categoryAverages } from './finance.js';
 import { demoData } from './demo.js';
+import { CADENCES } from './recurring.js';
+import { aiReady, AI_MODELS } from './ai.js';
+import {
+  state, setRenderer, rerender, add, markDirty, change, toast, go, brandMark, catName, catColor, ownerLabel,
+  ownerColor, ownerDot, catDot, ownerSelect, periodPicker, categorySelect, panel, analysis,
+} from './ui.js';
+import { renderBudget } from './views/budget.js';
+import { renderForecast } from './views/forecast.js';
+import { renderGoals } from './views/goals.js';
+import { renderNetWorth } from './views/networth.js';
+import { renderClose } from './views/close.js';
+import { renderInsightsPanel, renderUpcomingPanel, renderAskPanel } from './views/insights.js';
+import { renderAiReview, aiCategorizeButton } from './views/ai.js';
 
 const root = document.getElementById('app');
-// Categoriekleuren: bewust zonder de twee partnerkleuren (kobalt en saffraan).
-const PALETTE = ['#2F9C95', '#8E6CD1', '#D9667B', '#5DA9E9', '#B5893B', '#4F9D69', '#C77DBA', '#E58F4E',
-  '#2B3A8C', '#7C8BA1', '#9BC53D', '#6B4E9B'];
-
-const state = {
-  data: null,
-  session: null, // { key, salt, iterations }
-  handle: null,
-  fileName: 'huishoudboekje' + EXT,
-  dirty: false,
-  demo: false,
-  view: 'overview',
-  period: todayIso().slice(0, 7),
-  periodMode: 'month',
-  tx: { period: todayIso().slice(0, 7), account: '', category: '', q: '', limit: 200, remember: true, adding: false },
-  unlock: { mode: 'start', fileText: null, error: '', busy: false, lastHandle: null },
-  importPending: null,
-  toast: '',
-  lastActivity: Date.now(),
-};
+state.fileName = 'huishoudboekje' + EXT;
 
 // ---------------------------------------------------------------- algemeen
 
-function rerender() {
+function render() {
   const y = window.scrollY;
   root.replaceChildren(state.data ? renderShell() : renderUnlock());
   window.scrollTo(0, y);
 }
-
-/** Zoals el.append, maar slaat null/false over (append zou die als tekst "null" tonen). */
-function add(el, ...kids) {
-  el.append(...kids.filter(k => k !== null && k !== undefined && k !== false));
-}
-
-function markDirty() {
-  state.dirty = true;
-}
-
-function change(fn) {
-  fn();
-  markDirty();
-  rerender();
-}
-
-function toast(msg) {
-  state.toast = msg;
-  rerender();
-  clearTimeout(toast.t);
-  toast.t = setTimeout(() => { state.toast = ''; rerender(); }, 3500);
-}
-
-/** Twee gestapelde strepen: het beeldmerk, afgeleid van de inkomens- en uitgavenstreep. */
-function brandMark(large = false) {
-  return h('span', { class: 'mark' + (large ? ' lg' : ''), 'aria-hidden': 'true' },
-    h('span', { class: 'mark-a' }), h('span', { class: 'mark-b' }));
-}
-
-function catName(id) {
-  if (!id) return 'Ongecategoriseerd';
-  const c = categoryById(state.data, id);
-  return c ? c.name : 'Ongecategoriseerd';
-}
-
-function catColor(id) {
-  const i = state.data.categories.findIndex(c => c.id === id);
-  return i < 0 ? '#B9BBC9' : PALETTE[i % PALETTE.length];
-}
-
-function ownerLabel(owner) {
-  if (owner === 'joint') return 'Gezamenlijk';
-  const p = state.data.persons.find(x => x.id === owner);
-  return p ? p.name : '?';
-}
+setRenderer(render);
 
 async function save() {
   if (state.demo) { toast('Voorbeelddata wordt niet opgeslagen.'); return; }
@@ -158,7 +108,7 @@ function renderUnlock() {
       u.busy = true; u.error = ''; rerender();
       try {
         const { data, session } = await decryptFile(u.fileText, pw.value);
-        state.data = data;
+        state.data = migrateData(data);
         state.session = session;
         u.fileText = null;
       } catch (e) {
@@ -241,75 +191,79 @@ async function openLast() {
 }
 
 function startDemo() {
-  state.data = demoData();
+  state.data = migrateData(demoData());
   state.demo = true;
   rerender();
 }
 
 // ---------------------------------------------------------------- schil
 
-function renderShell() {
-  const tabs = [
-    ['overview', 'Overzicht'],
-    ['transactions', 'Transacties'],
-    ['import', 'Importeren'],
-    ['settings', 'Instellingen'],
-  ];
-  const nav = h('nav', { class: 'tabs' }, tabs.map(([id, label]) =>
-    h('button', { class: 'tab' + (state.view === id ? ' active' : ''), onclick: () => { state.view = id; rerender(); window.scrollTo(0, 0); } }, label)));
+const NAV = [
+  ['overview', 'Overzicht'],
+  ['transactions', 'Transacties'],
+  ['budget', 'Budget'],
+  ['forecast', 'Vooruit'],
+  ['goals', 'Doelen'],
+  ['networth', 'Vermogen'],
+  ['close', 'Maand afsluiten'],
+  ['import', 'Importeren'],
+  ['settings', 'Instellingen'],
+];
+const PRIMARY = ['overview', 'transactions', 'budget', 'forecast'];
 
-  const view = state.view === 'overview' ? renderOverview()
-    : state.view === 'transactions' ? renderTransactions()
-    : state.view === 'import' ? renderImport()
-    : renderSettings();
+function renderView() {
+  switch (state.view) {
+    case 'transactions': return renderTransactions();
+    case 'budget': return renderBudget();
+    case 'forecast': return renderForecast();
+    case 'goals': return renderGoals();
+    case 'networth': return renderNetWorth();
+    case 'close': return renderClose();
+    case 'import': return renderImport();
+    case 'settings': return renderSettings();
+    default: return renderOverview();
+  }
+}
+
+function renderShell() {
+  const a = analysis();
+  const alerts = a.insights.filter(i => i.severity === 'alert' || i.severity === 'warn').length;
+  const label = id => NAV.find(n => n[0] === id)[1];
+  const navItem = ([id, text], cls = 'nav-item') => h('button', {
+    class: cls + (state.view === id ? ' active' : ''), 'aria-current': state.view === id ? 'page' : null,
+    onclick: () => go(id),
+  }, text, id === 'overview' && alerts ? h('span', { class: 'badge', title: `${alerts} aandachtspunt(en)` }, alerts) : null);
+  const names = `${state.data.persons[0].name} & ${state.data.persons[1].name}`;
+  const fileInfo = state.demo ? h('span', { class: 'pill' }, 'Voorbeelddata')
+    : h('span', { class: 'filename', title: state.fileName }, state.dirty ? '● ' + state.fileName : state.fileName);
+  const saveBtn = cls => h('button', { class: 'btn sm ' + cls + (state.dirty ? ' primary' : ''), onclick: save, disabled: state.demo, title: 'Opslaan (Ctrl/Cmd+S)' }, 'Opslaan');
+  const lockBtn = cls => h('button', { class: 'btn sm ghost ' + cls, onclick: lock }, state.demo ? 'Sluiten' : 'Vergrendelen');
+  const moreActive = !PRIMARY.includes(state.view);
 
   return h('div', { class: 'shell' },
-    h('header', { class: 'topbar' },
-      h('div', { class: 'brand' }, brandMark(), h('span', null, `${state.data.persons[0].name} & ${state.data.persons[1].name}`)),
-      nav,
-      h('div', { class: 'actions' },
-        state.demo ? h('span', { class: 'pill' }, 'Voorbeelddata')
-          : h('span', { class: 'filename', title: state.fileName }, state.dirty ? '● ' + state.fileName : state.fileName),
-        h('button', { class: 'btn sm' + (state.dirty ? ' primary' : ''), onclick: save, disabled: state.demo, title: 'Opslaan (Ctrl/Cmd+S)' }, 'Opslaan'),
-        h('button', { class: 'btn sm ghost', onclick: lock }, state.demo ? 'Sluiten' : 'Vergrendelen'))),
-    h('main', { class: 'main' }, view),
-    state.toast ? h('div', { class: 'toast' }, state.toast) : null,
+    h('aside', { class: 'side' },
+      h('div', { class: 'brand' }, brandMark(), h('span', null, names)),
+      h('nav', { class: 'nav', 'aria-label': 'Hoofdmenu' }, NAV.map(n => navItem(n))),
+      h('div', { class: 'side-foot' }, fileInfo, h('div', { class: 'row' }, saveBtn(''), lockBtn('')))),
+    h('header', { class: 'mtop' },
+      h('div', { class: 'brand' }, brandMark(), h('span', null, label(state.view))),
+      saveBtn(''), lockBtn('')),
+    h('main', { class: 'main' }, renderView()),
+    h('nav', { class: 'tabbar', 'aria-label': 'Hoofdmenu' },
+      PRIMARY.map(id => navItem([id, label(id)], 'tab')),
+      h('button', { class: 'tab' + (moreActive || state.moreOpen ? ' active' : ''), onclick: () => { state.moreOpen = !state.moreOpen; rerender(); } }, 'Meer')),
+    state.moreOpen ? h('div', { class: 'sheet-wrap', onclick: e => { if (e.target === e.currentTarget) { state.moreOpen = false; rerender(); } } },
+      h('div', { class: 'sheet', role: 'dialog', 'aria-label': 'Meer' },
+        NAV.filter(n => !PRIMARY.includes(n[0])).map(n => navItem(n, 'sheet-item')),
+        h('div', { class: 'sheet-foot' }, fileInfo))) : null,
+    state.toast ? h('div', { class: 'toast', role: 'status' }, state.toast) : null,
   );
 }
 
 // ---------------------------------------------------------------- overzicht
 
-function periodPicker(get, set, allowAll = false, variant = '') {
-  const p = get();
-  const isYear = p.length === 4;
-  const step = d => set(p === 'all' ? p : isYear ? String(Number(p) + d) : shiftMonth(p, d));
-  const modeSel = h('select', {
-    'aria-label': 'Periode',
-    onchange: e => {
-      const v = e.target.value;
-      const ref = p === 'all' ? todayIso().slice(0, 7) : p;
-      set(v === 'month' ? (ref.length === 4 ? ref + '-12' : ref) : v === 'year' ? ref.slice(0, 4) : 'all');
-    },
-  },
-  h('option', { value: 'month', selected: p.length === 7 }, 'Maand'),
-  h('option', { value: 'year', selected: isYear }, 'Jaar'),
-  allowAll ? h('option', { value: 'all', selected: p === 'all' }, 'Alles') : null);
-  return h('div', { class: 'period ' + variant },
-    h('button', { class: 'step', onclick: () => step(-1), disabled: p === 'all', 'aria-label': 'Vorige periode' }, '‹'),
-    h('span', { class: 'period-label' }, p === 'all' ? 'Alle transacties' : fmtPeriod(p)),
-    h('button', { class: 'step', onclick: () => step(1), disabled: p === 'all', 'aria-label': 'Volgende periode' }, '›'),
-    modeSel);
-}
-
-function ownerColor(owner) {
-  return owner === 'p1' ? 'var(--p1)' : owner === 'p2' ? 'var(--p2)' : 'var(--joint)';
-}
-
 function goToTransactions(filter) {
-  Object.assign(state.tx, { account: '', q: '', category: '', ...filter });
-  state.view = 'transactions';
-  rerender();
-  window.scrollTo(0, 0);
+  go('transactions', { filter });
 }
 
 function renderOverview() {
@@ -319,8 +273,8 @@ function renderOverview() {
       h('h2', null, 'Nog niets te zien'),
       h('p', null, 'Vul bij Instellingen jullie netto-inkomen in en importeer daarna een export van ING of ABN AMRO. Handmatig invoeren kan ook.'),
       h('div', { class: 'row center' },
-        h('button', { class: 'btn primary', onclick: () => { state.view = 'import'; rerender(); } }, 'Bankexport importeren'),
-        h('button', { class: 'btn', onclick: () => { state.view = 'settings'; rerender(); } }, 'Instellingen')));
+        h('button', { class: 'btn primary', onclick: () => go('import') }, 'Bankexport importeren'),
+        h('button', { class: 'btn', onclick: () => go('settings') }, 'Instellingen')));
   }
   const s = summarize(d, state.period);
   const split = computeSplit(d, state.period);
@@ -330,21 +284,42 @@ function renderOverview() {
   return h('div', { class: 'overview' },
     renderHero(s),
     h('div', { class: 'ov-grid' },
+      renderInsightsPanel(),
+      renderUpcomingPanel()),
+    h('div', { class: 'ov-grid' },
       renderCategories(s),
       renderSplit(split)),
-    renderNetTrend(trend));
+    renderNetTrend(trend),
+    renderAskPanel());
 }
 
 // --- Blikvanger: twee strepen op dezelfde schaal -------------------------------
 
 function renderHero(s) {
   const d = state.data;
+  const a = analysis();
   const byOwner = incomeByOwner(d, state.period);
-  const scale = Math.max(1, s.income, s.expense);
+  // Lopende maand: wat nog verwacht wordt hoort erbij, anders lijkt elke maand vóór
+  // de salarisdag een tekort.
+  const live = state.period === a.asOf.slice(0, 7) && (a.outlook.expectedIncome > 0 || a.outlook.expectedFixed > 0);
+  const o = a.outlook;
+  const expByOwner = {};
+  if (live) for (const e of o.upcoming) {
+    if (e.item.kind !== 'income') continue;
+    const acc = accountById(d, e.item.accountId);
+    const owner = acc ? acc.owner : 'joint';
+    expByOwner[owner] = (expByOwner[owner] || 0) + e.amount;
+  }
+  const scale = Math.max(1, s.income + (live ? o.expectedIncome : 0), s.expense + (live ? o.expectedFixed : 0));
   const pct = v => (Math.max(0, v) / scale) * 100;
 
   let headline;
-  if (s.income === 0 && s.expense === 0) headline = 'Geen transacties in deze periode.';
+  let sub = null;
+  if (live) {
+    headline = o.projectedNet >= 0 ? `Op weg naar ${fmtMoneyRound(o.projectedNet)} over deze maand` : `Op weg naar ${fmtMoneyRound(-o.projectedNet)} tekort deze maand`;
+    const still = [o.expectedIncome ? `${fmtMoney(o.expectedIncome)} binnen` : null, o.expectedFixed ? `${fmtMoney(o.expectedFixed)} aan vaste lasten` : null].filter(Boolean).join(' en ');
+    sub = `Tot nu toe ${fmtMoney(s.income)} binnen en ${fmtMoney(s.expense)} uit. Nog verwacht: ${still}, plus de gewone dagelijkse uitgaven.`;
+  } else if (s.income === 0 && s.expense === 0) headline = 'Geen transacties in deze periode.';
   else if (s.net >= 0) headline = `${fmtMoneyRound(s.net)} over van ${fmtMoneyRound(s.income)}`;
   else headline = `${fmtMoneyRound(-s.net)} meer uitgegeven dan er binnenkwam`;
 
@@ -358,7 +333,13 @@ function renderHero(s) {
       title: `${name}: ${fmtMoney(byOwner[o])}`,
     }, w > 12 ? h('span', null, name) : null);
   });
-  if (s.net < 0) incomeSegs.push(h('div', { class: 'seg gap short', style: { width: pct(-s.net) + '%' }, title: `Tekort: ${fmtMoney(-s.net)}` }));
+  for (const o2 of ['p1', 'p2', 'joint']) {
+    if (!expByOwner[o2]) continue;
+    const w = pct(expByOwner[o2]);
+    incomeSegs.push(h('div', { class: 'seg expected', style: { width: w + '%', borderColor: ownerColor(o2), color: ownerColor(o2) }, title: `Nog verwacht, ${ownerLabel(o2)}: ${fmtMoney(expByOwner[o2])}` },
+      w > 12 ? h('span', null, 'verwacht') : null));
+  }
+  if (s.net < 0 && !live) incomeSegs.push(h('div', { class: 'seg gap short', style: { width: pct(-s.net) + '%' }, title: `Tekort: ${fmtMoney(-s.net)}` }));
 
   // Uitgavenstreep: grootste categorieën, rest samengevoegd
   const top = s.categories.slice(0, 6);
@@ -373,30 +354,50 @@ function renderHero(s) {
     }, w > 12 ? h('span', null, catName(c.categoryId)) : null);
   });
   if (rest > 0) expenseSegs.push(h('div', { class: 'seg rest', style: { width: pct(rest) + '%' }, title: `Overige categorieën: ${fmtMoney(rest)}` }));
-  if (s.net > 0) expenseSegs.push(h('div', { class: 'seg gap over', style: { width: pct(s.net) + '%' }, title: `Over: ${fmtMoney(s.net)}` },
+  if (live && o.expectedFixed > 0) {
+    expenseSegs.push(h('div', { class: 'seg expected out', style: { width: pct(o.expectedFixed) + '%' }, title: `Nog verwachte vaste lasten: ${fmtMoney(o.expectedFixed)}` },
+      pct(o.expectedFixed) > 10 ? h('span', null, 'nog vast') : null));
+  }
+  if (s.net > 0 && !live) expenseSegs.push(h('div', { class: 'seg gap over', style: { width: pct(s.net) + '%' }, title: `Over: ${fmtMoney(s.net)}` },
     pct(s.net) > 10 ? h('span', null, 'over') : null));
 
   return h('section', { class: 'hero' },
     h('div', { class: 'hero-inner' },
       h('div', { class: 'hero-top' },
         periodPicker(() => state.period, v => { state.period = v; rerender(); }, false, 'on-dark')),
-      h('h1', { class: 'hero-line' }, headline),
+      h('h1', { class: 'hero-line' + (sub ? ' with-sub' : '') }, headline),
+      sub ? h('p', { class: 'hero-sub' }, sub) : null,
       h('div', { class: 'stripes' },
         h('div', { class: 'stripe-row' },
           h('span', { class: 'stripe-name' }, 'Binnen'),
           h('div', { class: 'stripe' }, incomeSegs),
-          h('span', { class: 'stripe-total' }, fmtMoney(s.income))),
+          h('span', { class: 'stripe-total' }, fmtMoney(s.income + (live ? o.expectedIncome : 0)))),
         h('div', { class: 'stripe-row' },
           h('span', { class: 'stripe-name' }, 'Uit'),
           h('div', { class: 'stripe' }, expenseSegs),
-          h('span', { class: 'stripe-total' }, fmtMoney(s.expense)))),
+          h('span', { class: 'stripe-total' }, fmtMoney(s.expense + (live ? o.expectedFixed : 0))))),
       h('dl', { class: 'facts' },
+        ...outlookFacts(),
         h('div', null, h('dt', null, 'Spaarquote'), h('dd', null, fmtPct(s.savingsRate))),
         ...owners.filter(o => o !== 'joint').map(o =>
           h('div', null, h('dt', null, h('i', { class: 'dot', style: { background: ownerColor(o) } }), `Inkomen ${ownerLabel(o)}`), h('dd', null, fmtMoney(byOwner[o])))),
         s.uncategorized > 0 ? h('div', { class: 'fact-action' },
           h('button', { class: 'link-btn', onclick: () => goToTransactions({ period: state.period, category: '__none' }) },
             `${s.uncategorized} zonder categorie`)) : null)));
+}
+
+/** Voor de lopende maand: waar komen we uit, en wat kan er per dag nog uit? */
+function outlookFacts() {
+  const a = analysis();
+  if (state.period !== a.asOf.slice(0, 7)) return [];
+  const o = a.outlook;
+  const out = [];
+  if (o.daysLeft > 0) {
+    out.push(h('div', { title: `Inkomsten (ook nog verwacht) min uitgaven, nog komende vaste lasten${o.goalsMonthly ? ` en ${fmtMoney(o.goalsMonthly)} voor spaardoelen` : ''}, verdeeld over de resterende dagen.` },
+      h('dt', null, 'Vrij te besteden per dag'),
+      h('dd', null, fmtMoney(o.safePerDay))));
+  }
+  return out;
 }
 
 // --- Categorieën met afwijking t.o.v. eerdere maanden --------------------------
@@ -444,7 +445,7 @@ function renderSplit(sp) {
       h('p', { class: 'panel-sub' }, 'Inleg en gedeelde uitgaven, naar rato van netto-inkomen')));
   if (!sp.hasJoint) {
     add(panel, h('p', { class: 'muted' }, 'Geef bij Instellingen aan welke rekening gezamenlijk is. Dan zie je hier hoe jullie bijdragen zich verhouden.'),
-      h('button', { class: 'btn sm', onclick: () => { state.view = 'settings'; rerender(); } }, 'Rekeningen instellen'));
+      h('button', { class: 'btn sm', onclick: () => go('settings') }, 'Rekeningen instellen'));
     return panel;
   }
   if (sp.totalContribution === 0) {
@@ -498,7 +499,11 @@ function renderSplit(sp) {
 // --- Wat bleef er over, per maand ----------------------------------------------
 
 function renderNetTrend(trend) {
-  const nets = trend.map(t => ({ ...t, net: t.income - t.expense }));
+  const a = analysis();
+  const cur = a.asOf.slice(0, 7);
+  const nets = trend.map(t => (t.period === cur && (a.outlook.expectedIncome || a.outlook.expectedFixed)
+    ? { ...t, net: a.outlook.projectedNet, expected: true }
+    : { ...t, net: t.income - t.expense }));
   // Boven de lijn wat overbleef, eronder tekorten; de ruimte volgt de echte verhouding.
   const maxPos = Math.max(0, ...nets.map(t => t.net));
   const maxNeg = Math.max(0, ...nets.map(t => -t.net));
@@ -516,11 +521,11 @@ function renderNetTrend(trend) {
         class: 'net-col' + (t.period === state.period ? ' current' : ''),
         style: { gridTemplateRows: rows },
         role: 'listitem',
-        title: `${fmtPeriod(t.period)}: ${t.net >= 0 ? 'over' : 'tekort'} ${fmtMoney(Math.abs(t.net))}${isFinite(rate) ? `, spaarquote ${fmtPct(rate)}` : ''}`,
+        title: `${fmtPeriod(t.period)}: ${t.expected ? 'verwacht ' : ''}${t.net >= 0 ? 'over' : 'tekort'} ${fmtMoney(Math.abs(t.net))}${isFinite(rate) && !t.expected ? `, spaarquote ${fmtPct(rate)}` : ''}`,
         onclick: () => { state.period = t.period; rerender(); window.scrollTo({ top: 0, behavior: 'smooth' }); },
       },
-      h('span', { class: 'net-up' }, t.net > 0 ? h('span', { class: 'net-bar pos', style: { height: hpct + '%' } }) : null),
-      h('span', { class: 'net-down' }, t.net < 0 ? h('span', { class: 'net-bar neg', style: { height: hpct + '%' } }) : null),
+      h('span', { class: 'net-up' }, t.net > 0 ? h('span', { class: 'net-bar pos' + (t.expected ? ' expected' : ''), style: { height: hpct + '%' } }) : null),
+      h('span', { class: 'net-down' }, t.net < 0 ? h('span', { class: 'net-bar neg' + (t.expected ? ' expected' : ''), style: { height: hpct + '%' } }) : null),
       h('span', { class: 'net-label' }, monthShort(t.period)));
     })));
 }
@@ -533,19 +538,10 @@ function filteredTransactions() {
   return state.data.transactions
     .filter(tx => inPeriod(tx.date, f.period))
     .filter(tx => !f.account || tx.accountId === f.account)
-    .filter(tx => !f.category || (f.category === '__none' ? !tx.categoryId : tx.categoryId === f.category))
-    .filter(tx => !q || `${tx.counterparty} ${tx.description}`.toLowerCase().includes(q))
+    .filter(tx => !f.category || (f.category === '__none' ? !tx.categoryId : txParts(tx).some(p => p.categoryId === f.category)))
+    .filter(tx => !f.tag || (tx.tags || []).includes(f.tag))
+    .filter(tx => !q || `${tx.counterparty} ${tx.description} ${tx.note || ''} ${(tx.tags || []).map(t => '#' + t).join(' ')}`.toLowerCase().includes(q))
     .sort((a, b) => b.date.localeCompare(a.date));
-}
-
-function categorySelect(value, onchange, { includeAll = false, includeNone = true } = {}) {
-  const d = state.data;
-  const groups = ['expense', 'income', 'transfer'];
-  return h('select', { onchange: e => onchange(e.target.value) },
-    includeAll ? h('option', { value: '', selected: !value }, 'Alle categorieën') : null,
-    includeNone ? h('option', { value: includeAll ? '__none' : '', selected: includeAll ? value === '__none' : !value }, 'Ongecategoriseerd') : null,
-    groups.map(kind => h('optgroup', { label: KIND_LABELS[kind] },
-      d.categories.filter(c => c.kind === kind).map(c => h('option', { value: c.id, selected: c.id === value }, c.name)))));
 }
 
 function ruleFromCounterparty(name) {
@@ -591,21 +587,29 @@ function renderTransactions() {
     }, 250);
   });
 
+  const tags = allTags();
   return h('div', { class: 'stack' },
     h('div', { class: 'toolbar' },
       periodPicker(() => f.period, v => { f.period = v; rerender(); }, true),
-      h('button', { class: 'btn primary', onclick: () => { f.adding = !f.adding; rerender(); } }, f.adding ? 'Annuleren' : '+ Transactie')),
+      h('div', { class: 'row' },
+        aiCategorizeButton(),
+        h('button', { class: 'btn primary', onclick: () => { f.adding = !f.adding; rerender(); } }, f.adding ? 'Annuleren' : '+ Transactie'))),
     f.adding ? renderAddForm() : null,
-    h('div', { class: 'filters' },
+    renderAiReview(),
+    h('div', { class: 'filters' + (tags.length ? ' with-tags' : '') },
       search,
-      h('select', { onchange: e => { f.account = e.target.value; rerender(); } },
+      h('select', { onchange: e => { f.account = e.target.value; rerender(); }, 'aria-label': 'Rekening' },
         h('option', { value: '' }, 'Alle rekeningen'),
         d.accounts.map(a => h('option', { value: a.id, selected: a.id === f.account }, a.name))),
       categorySelect(f.category, v => { f.category = v; rerender(); }, { includeAll: true }),
+      tags.length ? h('select', { onchange: e => { f.tag = e.target.value; rerender(); }, 'aria-label': 'Tag' },
+        h('option', { value: '' }, 'Alle tags'),
+        tags.map(t => h('option', { value: t, selected: t === f.tag }, '#' + t))) : null,
       h('label', { class: 'check', title: 'Bij handmatig categoriseren een regel maken voor deze tegenpartij' },
         h('input', { type: 'checkbox', checked: f.remember, onchange: e => { f.remember = e.target.checked; } }),
         'Keuze onthouden als regel')),
-    h('div', { class: 'list-meta muted' }, `${list.length} transacties, samen ${fmtMoney(total)} (zonder overboekingen)`),
+    f.tag ? renderTagSummary(list, f.tag) : null,
+    h('div', { class: 'list-meta muted' }, `${list.length} transacties, samen ${fmtMoney(total)} (zonder overboekingen). Klik op een transactie voor notitie, tags of splitsen.`),
     h('div', { class: 'txlist' },
       shown.length === 0 ? h('p', { class: 'muted pad' }, 'Geen transacties gevonden.') : null,
       shown.map(tx => renderTxRow(tx))),
@@ -616,15 +620,20 @@ function renderTxRow(tx) {
   const d = state.data;
   const acc = accountById(d, tx.accountId);
   const kind = txKind(d, tx);
-  return h('div', { class: 'tx' + (tx.categoryId ? '' : ' uncat') },
+  const open = state.tx.open === tx.id;
+  const row = h('div', { class: 'tx' + (tx.categoryId ? '' : ' uncat') + (open ? ' open' : '') },
     h('div', { class: 'tx-date' }, fmtDate(tx.date)),
-    h('div', { class: 'tx-main' },
+    h('button', { class: 'tx-main', 'aria-expanded': open ? 'true' : 'false', onclick: () => { state.tx.open = open ? null : tx.id; rerender(); } },
       h('div', { class: 'tx-cp' }, tx.counterparty || '(geen naam)'),
       h('div', { class: 'tx-sub' },
         tx.description ? h('span', null, tx.description) : null,
         h('span', { class: 'tag' }, h('i', { class: 'dot', style: { background: acc ? ownerColor(acc.owner) : 'var(--muted)' } }), acc ? acc.name : 'Onbekende rekening'),
-        tx.source === 'manual' ? h('span', { class: 'tag' }, 'handmatig') : null)),
-    h('div', { class: 'tx-cat' }, categorySelect(tx.categoryId, v => setCategory(tx, v))),
+        tx.source === 'manual' ? h('span', { class: 'tag' }, 'handmatig') : null,
+        tx.categorySource === 'ai' ? h('span', { class: 'tag' }, 'door Claude') : null,
+        tx.splits ? h('span', { class: 'tag' }, `gesplitst in ${tx.splits.length}`) : null,
+        tx.note ? h('span', { class: 'tag note' }, tx.note) : null,
+        (tx.tags || []).map(t => h('span', { class: 'tag hash' }, '#' + t)))),
+    h('div', { class: 'tx-cat' }, tx.splits ? h('span', { class: 'muted fine-inline' }, 'Meerdere categorieën') : categorySelect(tx.categoryId, v => setCategory(tx, v))),
     h('div', { class: 'tx-shared' },
       kind === 'expense'
         ? h('label', { class: 'check', title: 'Telt mee als gezamenlijke uitgave in de verdeling' },
@@ -639,6 +648,81 @@ function renderTxRow(tx) {
         change(() => { d.transactions.splice(d.transactions.indexOf(tx), 1); });
       },
     }, '×'));
+  return open ? h('div', { class: 'tx-wrap' }, row, renderTxEditor(tx)) : row;
+}
+
+function allTags() {
+  const set = new Set();
+  for (const t of state.data.transactions) for (const tag of t.tags || []) set.add(tag);
+  return [...set].sort();
+}
+
+function normTag(s) {
+  return String(s).trim().toLowerCase().replace(/^#/, '').replace(/\s+/g, '-').replace(/[^a-z0-9à-ÿ_-]/g, '');
+}
+
+/** Totaal per tag, bijvoorbeeld wat een vakantie in totaal kostte. */
+function renderTagSummary(list, tag) {
+  const d = state.data;
+  const s = summarize({ ...d, transactions: list }, 'all');
+  const days = list.length ? [list[list.length - 1].date, list[0].date] : null;
+  return panel('tag-sum', `#${tag}: ${fmtMoney(s.expense)} uitgegeven`, days ? `${list.length} transacties van ${fmtDateShort(days[0])} tot ${fmtDateShort(days[1])}` : null,
+    h('ul', { class: 'clist' }, s.categories.map(c => h('li', null, catDot(c.categoryId), catName(c.categoryId), h('strong', { class: 'num push' }, fmtMoney(c.amount))))));
+}
+
+function renderTxEditor(tx) {
+  const d = state.data;
+  const note = h('input', { value: tx.note || '', placeholder: 'Notitie, bijv. "cadeau voor mama"' });
+  note.addEventListener('change', () => change(() => { tx.note = note.value.trim() || undefined; }));
+  const tagInput = h('input', { value: (tx.tags || []).map(t => '#' + t).join(' '), placeholder: '#vakantie-italie #verbouwing' });
+  tagInput.addEventListener('change', () => change(() => {
+    const tags = [...new Set(tagInput.value.split(/[\s,]+/).map(normTag).filter(Boolean))];
+    tx.tags = tags.length ? tags : undefined;
+  }));
+  const existing = allTags().filter(t => !(tx.tags || []).includes(t)).slice(0, 6);
+
+  // Splitsen: delen met elk een categorie; het laatste deel vult automatisch aan.
+  const splits = tx.splits || null;
+  const sign = tx.amount < 0 ? -1 : 1;
+  const splitEditor = splits ? h('div', { class: 'split-ed' },
+    splits.map((part, i) => h('div', { class: 'split-part' },
+      categorySelect(part.categoryId, v => change(() => { part.categoryId = v || null; tx.categoryId = tx.splits[0].categoryId; tx.categorySource = 'manual'; }), { includeNone: true }),
+      i < splits.length - 1
+        ? h('input', {
+          inputmode: 'decimal', value: (Math.abs(part.amount) / 100).toLocaleString('nl-NL'), 'aria-label': 'Bedrag deel',
+          onchange: e => change(() => {
+            const c = Math.abs(parseAmount(e.target.value)) || 0;
+            part.amount = sign * c;
+            const others = tx.splits.slice(0, -1).reduce((s, p) => s + p.amount, 0);
+            tx.splits[tx.splits.length - 1].amount = tx.amount - others;
+          }),
+        })
+        : h('span', { class: 'num split-rest' }, fmtMoney(part.amount)),
+      h('button', { class: 'icon-btn', 'aria-label': 'Deel verwijderen', onclick: () => change(() => {
+        tx.splits.splice(i, 1);
+        if (tx.splits.length < 2) { tx.categoryId = tx.splits[0]?.categoryId || tx.categoryId; delete tx.splits; }
+        else tx.splits[tx.splits.length - 1].amount = tx.amount - tx.splits.slice(0, -1).reduce((s, p) => s + p.amount, 0);
+      }) }, '×'))),
+    h('button', { class: 'btn sm', onclick: () => change(() => {
+      const last = tx.splits[tx.splits.length - 1];
+      const half = Math.round(last.amount / 2);
+      last.amount -= half;
+      tx.splits.push({ categoryId: null, amount: half });
+    }) }, '+ Deel')) : null;
+
+  return h('div', { class: 'tx-editor' },
+    h('div', { class: 'form-grid two' },
+      h('label', null, 'Notitie', note),
+      h('label', null, 'Tags', tagInput)),
+    existing.length ? h('div', { class: 'tag-suggest' }, h('span', { class: 'muted' }, 'Eerder gebruikt: '), existing.map(t => h('button', {
+      class: 'chip-btn', onclick: () => change(() => { tx.tags = [...(tx.tags || []), t]; }),
+    }, '#' + t))) : null,
+    splits ? h('div', null, h('h4', null, 'Gesplitst'), splitEditor)
+      : h('button', { class: 'btn sm', onclick: () => change(() => {
+        const half = Math.round(tx.amount / 2);
+        tx.splits = [{ categoryId: tx.categoryId || null, amount: tx.amount - half }, { categoryId: null, amount: half }];
+        tx.categorySource = 'manual';
+      }) }, 'Splitsen over categorieën'));
 }
 
 function renderAddForm() {
@@ -701,7 +785,7 @@ async function chooseImportFiles() {
   const unknown = new Map();
   for (const p of parsed) for (const r of p.rows) {
     if (r.iban && !findAccountByIban(state.data, r.iban) && !unknown.has(r.iban)) {
-      unknown.set(r.iban, { name: `${p.bank} ${r.iban.slice(-4)}`, owner: state.data.persons[0].id });
+      unknown.set(r.iban, { name: `${p.bank} ${r.iban.slice(-4)}`, owner: state.data.persons[0].id, kind: 'checking' });
     }
   }
   state.importPending = { files: parsed, unknown };
@@ -722,7 +806,7 @@ function commitImport() {
   const d = state.data;
   const pending = state.importPending;
   for (const [iban, info] of pending.unknown) {
-    d.accounts.push({ id: uid('a'), name: info.name.trim() || iban, iban, owner: info.owner });
+    d.accounts.push({ id: uid('a'), name: info.name.trim() || iban, iban, owner: info.owner, kind: info.kind || 'checking' });
   }
   const existing = new Set(d.transactions.map(t => t.importKey).filter(Boolean));
   let added = 0, dup = 0;
@@ -741,13 +825,19 @@ function commitImport() {
     existing.add(r.importKey);
     added++;
   }
+  // Saldo's uit de export overnemen (voor vooruitblik en vermogen)
+  let balances = 0;
+  for (const [iban, bal] of latestBalances(pending.files.flatMap(f => f.rows))) {
+    const acc = findAccountByIban(d, iban);
+    if (acc && (!acc.balance || bal.date >= acc.balance.date)) { acc.balance = bal; balances++; }
+  }
   // Nieuwe rekeningen kunnen eerdere transacties tot overboeking maken
   applyRules(d);
   state.importPending = null;
   markDirty();
   const latest = d.transactions.reduce((m, t) => (t.date > m ? t.date : m), '');
   if (latest) state.period = latest.slice(0, 7);
-  toast(`${added} transacties geïmporteerd${dup ? `, ${dup} dubbele overgeslagen` : ''}. Vergeet niet op te slaan.`);
+  toast(`${added} transacties geïmporteerd${dup ? `, ${dup} dubbele overgeslagen` : ''}${balances ? `, ${balances} saldo${balances === 1 ? '' : "'s"} bijgewerkt` : ''}. Vergeet niet op te slaan.`);
 }
 
 function renderImport() {
@@ -802,7 +892,10 @@ function renderImport() {
       [...pending.unknown.entries()].map(([iban, info]) => h('div', { class: 'form-grid acc' },
         h('label', null, 'IBAN', h('input', { value: iban, disabled: true })),
         h('label', null, 'Naam', h('input', { value: info.name, oninput: e => { info.name = e.target.value; } })),
-        h('label', null, 'Van', h('select', { onchange: e => { info.owner = e.target.value; } }, ownerOptions(info.owner)))))) : null,
+        h('label', null, 'Van', h('select', { onchange: e => { info.owner = e.target.value; } }, ownerOptions(info.owner))),
+        h('label', null, 'Soort', h('select', { onchange: e => { info.kind = e.target.value; } },
+          h('option', { value: 'checking', selected: info.kind !== 'savings' }, 'Betaalrekening'),
+          h('option', { value: 'savings', selected: info.kind === 'savings' }, 'Spaarrekening')))))) : null,
     h('div', { class: 'row' },
       h('button', { class: 'btn primary', onclick: commitImport, disabled: totalFresh === 0 && pending.unknown.size === 0 }, `${totalFresh} transacties importeren`),
       h('button', { class: 'btn ghost', onclick: () => { state.importPending = null; rerender(); } }, 'Annuleren')));
@@ -824,6 +917,8 @@ function renderSettings() {
           onchange: e => change(() => { const c = parseAmount(e.target.value || '0'); p.netIncome = isNaN(c) ? 0 : Math.max(0, c); }),
         }))))),
     renderAccountsSettings(),
+    renderAiSettings(),
+    renderForecastSettings(),
     renderCategorySettings(),
     renderRuleSettings(),
     renderSecuritySettings());
@@ -834,6 +929,9 @@ function renderAccountsSettings() {
   const ownerSel = (value, on) => h('select', { onchange: e => on(e.target.value) },
     d.persons.map(p => h('option', { value: p.id, selected: value === p.id }, p.name)),
     h('option', { value: 'joint', selected: value === 'joint' }, 'Gezamenlijk'));
+  const kindSel = (value, on) => h('select', { onchange: e => on(e.target.value) },
+    h('option', { value: 'checking', selected: value !== 'savings' }, 'Betaalrekening'),
+    h('option', { value: 'savings', selected: value === 'savings' }, 'Spaarrekening'));
   return h('section', { class: 'card' },
     h('h3', null, 'Rekeningen'),
     h('p', { class: 'muted' }, 'Rekeningen worden ook automatisch aangemaakt bij import. Voeg ook spaarrekeningen toe: overboekingen daarheen tellen dan niet als uitgave.'),
@@ -842,6 +940,7 @@ function renderAccountsSettings() {
       h('label', null, 'Naam', h('input', { value: a.name, onchange: e => change(() => { a.name = e.target.value.trim() || a.name; }) })),
       h('label', null, 'IBAN', h('input', { value: a.iban, onchange: e => change(() => { a.iban = normIban(e.target.value); applyRules(d); }) })),
       h('label', null, 'Van', ownerSel(a.owner, v => change(() => { a.owner = v; }))),
+      h('label', null, 'Soort', kindSel(a.kind, v => change(() => { a.kind = v; }))),
       h('button', {
         class: 'icon-btn', title: 'Verwijderen', 'aria-label': 'Rekening verwijderen',
         onclick: () => {
@@ -853,7 +952,43 @@ function renderAccountsSettings() {
           });
         },
       }, '×'))),
-    h('button', { class: 'btn', onclick: () => change(() => d.accounts.push({ id: uid('a'), name: 'Nieuwe rekening', iban: '', owner: 'joint' })) }, '+ Rekening'));
+    h('button', { class: 'btn', onclick: () => change(() => d.accounts.push({ id: uid('a'), name: 'Nieuwe rekening', iban: '', owner: 'joint', kind: 'checking' })) }, '+ Rekening'));
+}
+
+function renderAiSettings() {
+  const d = state.data;
+  const ai = d.settings.ai;
+  const key = h('input', { type: 'password', autocomplete: 'off', value: ai.key, placeholder: 'sk-ant-…', spellcheck: 'false' });
+  key.addEventListener('change', () => change(() => { ai.key = key.value.trim(); }));
+  return h('section', { class: 'card' },
+    h('div', { class: 'card-head' },
+      h('h3', null, 'Hulp van Claude (optioneel)'),
+      h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: ai.enabled, onchange: e => change(() => { ai.enabled = e.target.checked; }) }), 'Aan')),
+    h('p', { class: 'muted' }, 'Claude doet categorie-voorstellen voor transacties die de regels niet herkennen, beantwoordt vragen over jullie geldzaken en vat de maand samen bij het afsluiten.'),
+    ai.enabled ? [
+      h('div', { class: 'form-grid two' },
+        h('label', null, 'API-sleutel', key),
+        h('label', null, 'Model', h('select', { onchange: e => change(() => { ai.model = e.target.value; }) },
+          AI_MODELS.map(([id, label]) => h('option', { value: id, selected: ai.model === id }, label))))),
+      h('ul', { class: 'fine privacy' },
+        h('li', null, 'Categoriseren: alleen de naam van de tegenpartij en de omschrijving, zonder rekeningnummers en lange nummers.'),
+        h('li', null, 'Vragen en maandsamenvatting: alleen totalen per maand en categorie. Jullie namen worden "Partner A" en "Partner B".'),
+        h('li', null, 'De sleutel staat versleuteld in het huishoudboekje-bestand, dus je partner kan hem ook gebruiken. Zet een maandlimiet op de sleutel in de Claude Console.'),
+        h('li', null, 'De app praat alleen met api.anthropic.com; dat is vastgelegd in het beveiligingsbeleid van de pagina.')),
+    ] : null);
+}
+
+function renderForecastSettings() {
+  const d = state.data;
+  return h('section', { class: 'card' },
+    h('h3', null, 'Vooruitblik'),
+    h('div', { class: 'form-grid two' },
+      h('label', null, 'Aantal dagen vooruitkijken', h('select', { onchange: e => change(() => { d.settings.forecastDays = Number(e.target.value); }) },
+        [30, 60, 90].map(n => h('option', { value: n, selected: d.settings.forecastDays === n }, `${n} dagen`)))),
+      h('label', null, 'Waarschuw als een betaalrekening onder dit saldo komt (€)', h('input', {
+        inputmode: 'decimal', value: (d.settings.lowBalance / 100).toLocaleString('nl-NL'),
+        onchange: e => change(() => { const c = parseAmount(e.target.value || '0'); d.settings.lowBalance = Number.isNaN(c) ? 0 : Math.max(0, c); }),
+      }))));
 }
 
 function renderCategorySettings() {
@@ -932,3 +1067,13 @@ function renderSecuritySettings() {
   state.unlock.lastHandle = await getLastHandle();
   rerender();
 })();
+
+// Installeerbaar en offline bruikbaar. Met Trusted Types moet de scriptlocatie via een policy.
+if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  try {
+    const policy = window.trustedTypes
+      ? trustedTypes.createPolicy('hhb-sw', { createScriptURL: u => { if (u !== 'sw.js') throw new Error('Onverwacht script'); return u; } })
+      : null;
+    navigator.serviceWorker.register(policy ? policy.createScriptURL('sw.js') : 'sw.js').catch(() => {});
+  } catch { /* geen service worker: app werkt gewoon online */ }
+}

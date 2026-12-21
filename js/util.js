@@ -81,6 +81,94 @@ export function inPeriod(dateIso, period) {
   return period === 'all' || dateIso.startsWith(period);
 }
 
+// ---- datumrekenen (UTC, zodat zomertijd geen dag verschuift) ----
+export function parseIso(iso) {
+  const [y, m, d] = iso.split('-').map(Number);
+  return Date.UTC(y, m - 1, d);
+}
+
+export function isoFromMs(ms) {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+export function addDays(iso, n) {
+  return isoFromMs(parseIso(iso) + n * 86400000);
+}
+
+/** Aantal dagen van a naar b (positief als b later is). */
+export function daysBetween(a, b) {
+  return Math.round((parseIso(b) - parseIso(a)) / 86400000);
+}
+
+export function daysInMonth(period) {
+  const [y, m] = period.split('-').map(Number);
+  return new Date(Date.UTC(y, m, 0)).getUTCDate();
+}
+
+export function monthEnd(period) {
+  return `${period}-${String(daysInMonth(period)).padStart(2, '0')}`;
+}
+
+/** Zelfde dag n maanden later; dag wordt begrensd op de maandlengte. */
+export function addMonthsIso(iso, n, day) {
+  const p = shiftMonth(iso.slice(0, 7), n);
+  const d = Math.min(day || Number(iso.slice(8, 10)), daysInMonth(p));
+  return `${p}-${String(d).padStart(2, '0')}`;
+}
+
+/** Aantal maanden van periode a naar periode b (YYYY-MM). */
+export function monthsBetween(a, b) {
+  const [ya, ma] = a.split('-').map(Number);
+  const [yb, mb] = b.split('-').map(Number);
+  return (yb - ya) * 12 + (mb - ma);
+}
+
+export function median(arr) {
+  if (!arr.length) return 0;
+  const s = [...arr].sort((x, y) => x - y);
+  const mid = s.length >> 1;
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
+/** Variatiecoëfficiënt: spreiding t.o.v. het gemiddelde (0 = altijd hetzelfde). */
+export function cv(arr) {
+  if (arr.length < 2) return 0;
+  const mean = arr.reduce((a, b) => a + b, 0) / arr.length;
+  if (!mean) return 0;
+  const v = arr.reduce((a, b) => a + (b - mean) ** 2, 0) / arr.length;
+  return Math.sqrt(v) / Math.abs(mean);
+}
+
+export function fmtDateShort(iso) {
+  const [, m, d] = iso.split('-');
+  return `${Number(d)} ${MONTHS[Number(m) - 1]}`;
+}
+
+const WEEKDAYS = ['zo', 'ma', 'di', 'wo', 'do', 'vr', 'za'];
+export function weekday(iso) {
+  return WEEKDAYS[new Date(parseIso(iso)).getUTCDay()];
+}
+
+export function fmtRelDays(n) {
+  if (n === 0) return 'vandaag';
+  if (n === 1) return 'morgen';
+  if (n === -1) return 'gisteren';
+  return n > 0 ? `over ${n} dagen` : `${-n} dagen geleden`;
+}
+
+/** SVG-element maken (attributen via setAttribute: presentatie-attributen, geen inline style). */
+export function svg(tag, attrs, ...children) {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  if (attrs) for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === 'class') el.setAttribute('class', v);
+    else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, String(v));
+  }
+  appendChildren(el, children);
+  return el;
+}
+
 /**
  * Mini-DOM-helper. Tekst gaat altijd via textContent/TextNode, nooit via innerHTML,
  * zodat tekst uit bankbestanden geen script kan uitvoeren.

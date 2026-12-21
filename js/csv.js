@@ -84,6 +84,7 @@ function parseIng(text) {
     amount: col('Bedrag (EUR)', 'Amount (EUR)'),
     type: col('Mutatiesoort', 'Transaction type'),
     memo: col('Mededelingen', 'Notifications'),
+    balance: col('Saldo na mutatie', 'Resulting balance', 'Balance after transaction'),
   };
   if (c.date < 0 || c.amount < 0 || c.afbij < 0) throw new Error('ING-bestand mist verplichte kolommen.');
   const out = [];
@@ -103,6 +104,7 @@ function parseIng(text) {
       counterIban: c.counter >= 0 ? normIban(r[c.counter]) : '',
       description: squash(c.memo >= 0 ? r[c.memo] : ''),
       type: c.type >= 0 ? squash(r[c.type]) : '',
+      balanceAfter: c.balance >= 0 ? parseAmount(r[c.balance]) : NaN,
     });
   });
   return { bank: 'ING', rows: out, errors };
@@ -119,7 +121,7 @@ function parseAbnTab(text) {
     const amount = parseAmount(f[6]);
     if (!date || isNaN(amount)) { errors.push(`Regel ${idx + 1} overgeslagen`); return; }
     const d = parseAbnDescription(f.slice(7).join(' '));
-    out.push({ iban: normIban(f[0]), date, amount, ...d });
+    out.push({ iban: normIban(f[0]), date, amount, ...d, balanceAfter: parseAmount(f[4]) });
   });
   return { bank: 'ABN AMRO', rows: out, errors };
 }
@@ -190,4 +192,59 @@ export function assignImportKeys(rows) {
     seen.set(k, n);
     return { ...r, importKey: `${k}#${n}` };
   });
+}
+
+/**
+ * Laatst bekende saldo per rekening uit een export: het saldo na de laatste mutatie
+ * op de laatste datum. Volgorde binnen een dag is per bank anders, dus we zoeken de
+ * mutatie waarvan het saldo niet het "saldo ervoor" van een andere mutatie die dag is.
+ */
+export function latestBalances(rows) {
+  const byIban = new Map();
+  for (const r of rows) {
+    if (!r.iban || !Number.isFinite(r.balanceAfter)) continue;
+    const cur = byIban.get(r.iban);
+    if (!cur || r.date > cur.date) byIban.set(r.iban, { date: r.date, rows: [r] });
+    else if (r.date === cur.date) cur.rows.push(r);
+  }
+  const out = new Map();
+  for (const [iban, { date, rows: dayRows }] of byIban) {
+    const before = new Set(dayRows.map(r => r.balanceAfter - r.amount));
+    const last = dayRows.find(r => !before.has(r.balanceAfter)) || dayRows[dayRows.length - 1];
+    out.set(iban, { date, amount: last.balanceAfter });
+  }
+  return out;
+}
+
+/**
+ * DeGiro-portefeuille (Portfolio.csv, NL of EN). Geeft posities en totale waarde in EUR.
+ * Best effort: DeGiro wijzigt het formaat soms, dus de gebruiker controleert het totaal.
+ */
+export function parseDegiroPortfolio(text) {
+  const rows = parseCsv(text.replace(/^\uFEFF/, ''));
+  if (!rows.length) throw new Error('Leeg bestand.');
+  const head = rows[0].map(s => s.trim().toLowerCase());
+  const find = (...names) => head.findIndex(x => names.includes(x));
+  const c = {
+    name: find('product'),
+    isin: find('symbool/isin', 'symbol/isin', 'isin'),
+    qty: find('aantal', 'quantity', 'amount'),
+    value: find('waarde in eur', 'value in eur', 'waarde (eur)', 'value (eur)'),
+  };
+  if (c.name < 0 || c.value < 0) throw new Error('Dit lijkt geen DeGiro-portefeuille (Portfolio.csv). Exporteer via Portefeuille → Exporteren → CSV.');
+  const money = s => parseAmount(String(s || '').replace(/[A-Za-z\s]/g, ''));
+  const positions = [];
+  for (const r of rows.slice(1)) {
+    const name = squash(r[c.name]);
+    const value = money(r[c.value]);
+    if (!name || !Number.isFinite(value)) continue;
+    positions.push({
+      name,
+      isin: c.isin >= 0 ? squash(r[c.isin]) : '',
+      qty: c.qty >= 0 ? Number(String(r[c.qty]).replace(',', '.')) || 0 : 0,
+      value,
+    });
+  }
+  if (!positions.length) throw new Error('Geen posities gevonden in het bestand.');
+  return { positions, total: positions.reduce((s, p) => s + p.value, 0) };
 }

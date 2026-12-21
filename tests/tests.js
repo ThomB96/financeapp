@@ -1,8 +1,15 @@
 // Draai via een lokale webserver: open /tests/ in de browser.
 import { parseAmount } from '../js/util.js';
-import { parseCsv, parseBankFile, parseAbnDescription, assignImportKeys } from '../js/csv.js';
-import { newData, ruleMatches, categorize, findAccountByIban, TRANSFER_ID } from '../js/model.js';
-import { computeSplit, summarize } from '../js/finance.js';
+import { parseCsv, parseBankFile, parseAbnDescription, assignImportKeys, latestBalances, parseDegiroPortfolio } from '../js/csv.js';
+import { newData, ruleMatches, categorize, findAccountByIban, TRANSFER_ID, migrateData } from '../js/model.js';
+import { computeSplit, summarize, openBalance } from '../js/finance.js';
+import { detectRecurring, upcoming } from '../js/recurring.js';
+import { budgetStatus, suggestBudget } from '../js/budget.js';
+import { balanceOn, forecast } from '../js/forecast.js';
+import { goalStatus } from '../js/goals.js';
+import { netWorthOn } from '../js/networth.js';
+import { buildInsights } from '../js/insights.js';
+import { maskText } from '../js/ai.js';
 import { deriveKey, newSalt, encryptData, decryptFile } from '../js/crypto.js';
 
 const results = [];
@@ -156,6 +163,150 @@ await test('Versleutelen en ontsleutelen', async () => {
   msg = '';
   try { await decryptFile(JSON.stringify(obj), 'correct horse battery'); } catch (e) { msg = e.message; }
   eq(msg, 'Wachtwoord onjuist of bestand beschadigd.');
+});
+
+
+// ---------- uitbreiding: slimme functies ----------
+function household() {
+  const d = migrateData(newData(['A', 'B']));
+  d.persons[0].netIncome = 300000; d.persons[1].netIncome = 200000;
+  d.accounts = [
+    { id: 'a1', name: 'Eigen A', iban: 'NL00TEST0000000001', owner: 'p1', kind: 'checking' },
+    { id: 'a2', name: 'Eigen B', iban: 'NL00TEST0000000002', owner: 'p2', kind: 'checking' },
+    { id: 'aj', name: 'Samen', iban: 'NL00TEST0000000003', owner: 'joint', kind: 'checking' },
+  ];
+  return d;
+}
+let n = 0;
+const tx = (accountId, date, amount, counterparty, categoryId = null, extra = {}) =>
+  ({ id: 't' + (++n), accountId, date, amount, counterparty, counterIban: '', description: '', categoryId, categorySource: categoryId ? 'rule' : null, shared: null, source: 'test', ...extra });
+
+await test('migrateData vult ontbrekende velden aan zonder bestaande te wissen', () => {
+  const old = { version: 1, persons: [{ id: 'p1', name: 'A' }], accounts: [{ id: 'x', name: 'Spaarrekening', owner: 'p1' }], categories: [], rules: [], transactions: [], settings: { lowBalance: 5000 } };
+  const m = migrateData(old);
+  eq([m.version, m.accounts[0].kind, m.settings.lowBalance, m.settings.forecastDays, Array.isArray(m.goals), m.settings.ai.enabled], [2, 'savings', 5000, 60, true, false]);
+});
+
+await test('Terugkerende posten: maandelijks, prijsverhoging en volgende datum', () => {
+  const d = household();
+  for (let m = 1; m <= 6; m++) d.transactions.push(tx('a1', `2026-0${m}-10`, m >= 5 ? -1999 : -1799, 'Spotify', 'cat_abonnementen'));
+  for (let m = 1; m <= 6; m++) d.transactions.push(tx('aj', `2026-0${m}-01`, -145000, 'Verhuurder', 'cat_wonen'));
+  d.transactions.push(tx('a1', '2026-03-15', -8900, 'Eenmalige winkel', 'cat_huishouden'));
+  const items = detectRecurring(d, '2026-06-20');
+  const spot = items.find(i => i.name === 'Spotify');
+  const rent = items.find(i => i.name === 'Verhuurder');
+  eq([spot.cadence, spot.nextDate, spot.expected, spot.priceChange?.from, spot.priceChange?.to, spot.priceChange?.date], ['monthly', '2026-07-10', 1999, 1799, 1999, '2026-05-10']);
+  eq([rent.cadence, rent.nextDate], ['monthly', '2026-07-01']);
+  eq(items.some(i => i.name === 'Eenmalige winkel'), false);
+  const up = upcoming(items, '2026-06-21', '2026-07-12');
+  eq(up.map(u => u.item.name), ['Verhuurder', 'Spotify']);
+});
+
+await test('Budget: verbruik, verwachting aan het eind en status', () => {
+  const d = household();
+  d.budgets = { cat_boodschappen: 40000 };
+  d.transactions.push(tx('aj', '2026-06-03', -12000, 'Supermarkt', 'cat_boodschappen'));
+  d.transactions.push(tx('aj', '2026-06-09', -13000, 'Supermarkt', 'cat_boodschappen'));
+  const b = budgetStatus(d, '2026-06', '2026-06-10', []);
+  const r = b.rows.find(x => x.categoryId === 'cat_boodschappen');
+  eq([r.spent, r.budget, r.status], [25000, 40000, 'risk']);
+  if (!(r.projected > 40000)) throw new Error('verwachting zou boven budget moeten liggen, kreeg ' + r.projected);
+  const done = budgetStatus(d, '2026-05', '2026-06-10', []);
+  eq(done.isCurrent, false);
+});
+
+await test('Budgetvoorstel: mediaan van eerdere maanden, afgerond op €10', () => {
+  const d = household();
+  [31000, 36500, 33200].forEach((a, i) => d.transactions.push(tx('aj', `2026-0${i + 1}-05`, -a, 'Supermarkt', 'cat_boodschappen')));
+  eq(suggestBudget(d, 'cat_boodschappen', '2026-04'), 34000);
+});
+
+await test('Saldo op een datum en vooruitblik met vaste lasten', () => {
+  const d = household();
+  d.accounts[2].balance = { date: '2026-06-20', amount: 200000 };
+  d.transactions.push(tx('aj', '2026-06-18', -5000, 'Winkel', 'cat_huishouden'));
+  eq(balanceOn(d, d.accounts[2], '2026-06-17'), 205000);
+  for (let m = 1; m <= 6; m++) d.transactions.push(tx('aj', `2026-0${m}-01`, -150000, 'Verhuurder', 'cat_wonen'));
+  const rec = detectRecurring(d, '2026-06-20');
+  const fc = forecast(d, rec, '2026-06-20', 30);
+  const acc = fc.accounts.find(f => f.account.id === 'aj');
+  if (!(acc.low.balance <= 50000 && acc.low.date >= '2026-07-01')) throw new Error(`laagste punt verkeerd: ${JSON.stringify(acc.low)}`);
+  eq(acc.events.some(e => e.item.name === 'Verhuurder' && e.date === '2026-07-01'), true);
+});
+
+await test('Gesplitste transactie telt per categorie', () => {
+  const d = household();
+  d.transactions.push(tx('aj', '2026-06-05', -10000, 'Warenhuis', 'cat_huishouden', { splits: [{ categoryId: 'cat_huishouden', amount: -6000 }, { categoryId: 'cat_boodschappen', amount: -4000 }] }));
+  const s = summarize(d, '2026-06');
+  const by = Object.fromEntries(s.categories.map(c => [c.categoryId, c.amount]));
+  eq([s.expense, by.cat_huishouden, by.cat_boodschappen], [10000, 6000, 4000]);
+});
+
+await test('Openstaand saldo verrekenen', () => {
+  const d = household();
+  // A legt alles in, gezamenlijke kosten 1000: A had 600 moeten dragen
+  d.transactions.push(tx('aj', '2026-06-02', 100000, 'A', null, { counterIban: 'NL00TEST0000000001' }));
+  d.transactions.push(tx('a1', '2026-06-02', -100000, 'Samen', null, { counterIban: 'NL00TEST0000000003' }));
+  d.transactions.push(tx('aj', '2026-06-05', -100000, 'Supermarkt', 'cat_boodschappen'));
+  d.transactions.forEach(t => { if (t.counterIban) t.categoryId = TRANSFER_ID; });
+  const before = openBalance(d, '2026-06');
+  eq(before, 40000);
+  d.settlements.push({ id: 's1', date: '2026-06-30', period: '2026-06', from: 'p2', to: 'p1', amount: 40000 });
+  eq(openBalance(d, '2026-06'), 0);
+});
+
+await test('Doel: maandbedrag nodig en verdeling naar rato', () => {
+  const d = household();
+  const goal = { id: 'g', name: 'Vakantie', target: 300000, deadline: '2026-12', owner: 'joint', accountId: null, contributions: [{ date: '2026-05-28', amount: 60000 }], createdAt: '2026-05-01' };
+  const g = goalStatus(d, goal, '2026-06-15');
+  eq([g.progress, g.remaining], [60000, 240000]);
+  if (!(g.monthlyNeeded >= 34000 && g.monthlyNeeded <= 40000)) throw new Error('maandbedrag ' + g.monthlyNeeded);
+  eq(g.perPerson.map(p => Math.round(p.amount / g.monthlyNeeded * 10)), [6, 4]);
+});
+
+await test('Vermogen: rekeningen plus bezittingen min schulden', () => {
+  const d = household();
+  d.accounts[0].balance = { date: '2026-06-01', amount: 100000 };
+  d.assets.push({ id: 'x', name: 'Beleggen', kind: 'invest', owner: 'p1', values: [{ date: '2026-05-31', value: 500000 }] });
+  d.assets.push({ id: 'y', name: 'Lening', kind: 'loan', owner: 'p2', values: [{ date: '2026-05-31', value: 200000 }] });
+  const nw = netWorthOn(d, '2026-06-10');
+  eq(nw.total, 400000);
+});
+
+await test('Inzichten: dubbele afschrijving en prijsverhoging', () => {
+  const d = household();
+  for (let m = 1; m <= 6; m++) d.transactions.push(tx('a1', `2026-0${m}-10`, m >= 5 ? -1999 : -1799, 'Spotify', 'cat_abonnementen'));
+  d.transactions.push(tx('a2', '2026-06-15', -4999, 'Webwinkel', 'cat_huishouden'));
+  d.transactions.push(tx('a2', '2026-06-15', -4999, 'Webwinkel', 'cat_huishouden'));
+  const asOf = '2026-06-20';
+  const recurring = detectRecurring(d, asOf);
+  const ins = buildInsights(d, { asOf, recurring, budget: budgetStatus(d, '2026-06', asOf, recurring), forecast: forecast(d, recurring, asOf, 30), goals: [] });
+  const ids = ins.map(i => i.id.split(':')[0]);
+  eq([ids.includes('dup'), ids.includes('price')], [true, true]);
+  // Weggeklikt blijft weg
+  d.dismissed[ins.find(i => i.id.startsWith('dup')).id] = true;
+  const again = buildInsights(d, { asOf, recurring, budget: budgetStatus(d, '2026-06', asOf, recurring), forecast: forecast(d, recurring, asOf, 30), goals: [] });
+  eq(again.some(i => i.id.startsWith('dup')), false);
+});
+
+await test('Saldo uit de bankexport overnemen', () => {
+  const p = parseBankFile(ING_NL, 'ing.csv');
+  const b = latestBalances(p.rows);
+  eq(b.get('NL00TEST0000000001'), { date: '2024-11-24', amount: 417655 });
+});
+
+await test('DeGiro-portefeuille inlezen', () => {
+  const csv = 'Product,Symbool/ISIN,Aantal,Slotkoers,Lokale waarde,,Waarde in EUR\n' +
+    'VANGUARD FTSE ALL-WORLD,IE00TEST0001,12,"110,50",EUR,"1326,00","1326,00"\n' +
+    'CASH & CASH FUND & FTX CASH (EUR),,,,EUR,"54,20","54,20"\n';
+  const r = parseDegiroPortfolio(csv);
+  eq([r.positions.length, r.positions[0].qty, r.total], [2, 12, 138020]);
+});
+
+await test('Privacy: rekeningnummers en lange nummers worden gemaskeerd voor Claude', () => {
+  const m = maskText('Betaling NL00TEST0000000001 kenmerk 123456789012 Albert Heijn');
+  if (/NL00TEST|123456789012/.test(m)) throw new Error('niet gemaskeerd: ' + m);
+  if (!m.includes('Albert Heijn')) throw new Error('naam verdwenen: ' + m);
 });
 
 const failed = results.filter(r => r[0] !== 'ok').length;

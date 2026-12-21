@@ -49,7 +49,7 @@ const DEFAULT_RULES = [
 ];
 
 export function newData(names) {
-  return {
+  const d = {
     version: 1,
     persons: [
       { id: 'p1', name: names[0] || 'Persoon 1', netIncome: 0 },
@@ -61,6 +61,50 @@ export function newData(names) {
     transactions: [],
     settings: { autoLockMinutes: 15 },
   };
+  return migrateData(d);
+}
+
+export const DATA_VERSION = 2;
+export const AI_DEFAULT_MODEL = 'claude-opus-5-5';
+
+/**
+ * Brengt een (ouder) bestand op het huidige model. Alleen toevoegen, nooit weggooien,
+ * zodat een bestand dat je partner met een oudere versie opende niets verliest.
+ */
+export function migrateData(d) {
+  d.budgets ??= {};            // { categoryId: centen per maand }
+  d.goals ??= [];              // spaardoelen
+  d.assets ??= [];             // bezittingen en schulden buiten de betaalrekeningen
+  d.settlements ??= [];        // vastgelegde verrekeningen tussen partners
+  d.closes ??= {};             // { 'YYYY-MM': { closedAt, note } }
+  d.dismissed ??= {};          // weggeklikte inzichten
+  d.recurringIgnore ??= {};    // tegenpartijen die geen vaste last zijn
+  d.settings ??= {};
+  d.settings.autoLockMinutes ??= 15;
+  d.settings.forecastDays ??= 60;
+  d.settings.lowBalance ??= 10000;
+  d.settings.ai ??= { enabled: false, key: '', model: AI_DEFAULT_MODEL };
+  for (const a of d.accounts) {
+    a.kind ??= /spaar|saving|deposito/i.test(a.name) ? 'savings' : 'checking';
+  }
+  d.version = DATA_VERSION;
+  return d;
+}
+
+/**
+ * Delen van een transactie. Een gesplitste transactie (bijv. een webshopbestelling die
+ * deels huishouden en deels cadeau is) heeft meerdere delen; anders is er één deel.
+ */
+export function txParts(tx) {
+  if (Array.isArray(tx.splits) && tx.splits.length) return tx.splits;
+  return [{ categoryId: tx.categoryId || null, amount: tx.amount }];
+}
+
+/** Soort van één deel: de categorie bepaalt, zonder categorie het teken. */
+export function partKind(data, part) {
+  const cat = part.categoryId ? categoryById(data, part.categoryId) : null;
+  if (cat) return cat.kind;
+  return part.amount < 0 ? 'expense' : 'income';
 }
 
 export function categoryById(data, id) {
