@@ -1,0 +1,13 @@
+# Nooit financiële data in de repo
+*.csv
+*.CSV
+*.tab
+*.TAB
+*.txt
+*.hhb
+*.json
+!tests/*.json
+.DS_Store
+
+# Lokale tooling
+.claude/
